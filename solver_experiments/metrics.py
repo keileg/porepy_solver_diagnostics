@@ -8,6 +8,7 @@ during the run, so the derivation here is grouping and summarising, never recomp
 
 from __future__ import annotations
 
+import importlib.util
 import platform
 import socket
 import subprocess
@@ -332,7 +333,7 @@ def provenance() -> dict[str, Any]:
     """Record what the numbers depend on besides the case and solver configuration."""
     return {
         "porepy_commit": _git_description(Path(pp.__file__).parents[2]),
-        "pp_solvers_commit": _git_description(Path("/workdir/pp_solvers")),
+        "pp_solvers_commit": _pp_solvers_commit(),
         "telemetry_schema_version": pp.solvers.SCHEMA_VERSION,
         "acceptance_criterion": "porepy-defaults-unfrozen",
         "hostname": socket.gethostname(),
@@ -340,6 +341,14 @@ def provenance() -> dict[str, Any]:
         "python": platform.python_version(),
         "numpy": np.__version__,
     }
+
+
+def _pp_solvers_commit() -> str | None:
+    """Return the commit of the pp_solvers checkout on the path, without importing."""
+    spec = importlib.util.find_spec("pp_solvers")
+    if spec is None or spec.origin is None:
+        return None
+    return _git_description(Path(spec.origin).parents[2])
 
 
 def _git_description(repository: Path) -> str | None:
