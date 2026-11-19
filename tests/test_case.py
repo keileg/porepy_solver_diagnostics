@@ -22,6 +22,14 @@ from solver_experiments.case import (
 )
 
 
+def injection_pressures(params: dict) -> list[float]:
+    """The injection well's pressure at each interval start."""
+    return [
+        interval.values["pressures"]
+        for interval in params["well_schedule"]["injection_well"]
+    ]
+
+
 @pytest.fixture
 def shipped() -> dict:
     """Model parameters of the unmodified case."""
@@ -33,12 +41,7 @@ def test_default_spec_reproduces_the_shipped_example(shipped):
     from porepy.examples.geothermal_reservoir import set_model_params
 
     example = set_model_params()
-    assert (
-        shipped["injection_well_temperatures"] == example["injection_well_temperatures"]
-    )
-    assert shipped["injection_well_pressures"] == list(
-        example["injection_well_pressures"]
-    )
+    assert shipped["well_schedule"] == example["well_schedule"]
     assert np.allclose(
         shipped["lithostatic_stress_multipliers"],
         example["lithostatic_stress_multipliers"],
@@ -63,10 +66,12 @@ def test_only_the_injection_phase_pressures_are_scaled(shipped):
     axis actually under study.
 
     """
-    scaled = build_model_params(
-        CaseSpec(injection_pressure_scale=2.0), SolverSpec(), folder_name="unused"
-    )["injection_well_pressures"]
-    original = shipped["injection_well_pressures"]
+    scaled = injection_pressures(
+        build_model_params(
+            CaseSpec(injection_pressure_scale=2.0), SolverSpec(), folder_name="unused"
+        )
+    )
+    original = injection_pressures(shipped)
     assert scaled[:2] == original[:2]
     assert scaled[2:] == [2.0 * value for value in original[2:]]
 
@@ -79,7 +84,8 @@ def test_shortening_the_schedule_keeps_the_leading_time_points(shipped):
     full_schedule = shipped["time_manager"].schedule.get_array()
     short_schedule = short["time_manager"].schedule.get_array()
     assert np.allclose(short_schedule, full_schedule[:3])
-    assert len(short["injection_well_pressures"]) == 3
+    for name, intervals in short["well_schedule"].items():
+        assert intervals == shipped["well_schedule"][name][:3]
 
 
 def test_end_time_fraction_shortens_only_the_last_interval(shipped):
@@ -138,9 +144,36 @@ def test_ramping_the_well_opening_only_adds_stopping_points(shipped):
     assert np.allclose(opening, opening[0])
     assert opening[0] > SolverSpec().dt_min
 
-    pressures = ramped["injection_well_pressures"]
-    expected = np.interp(times, original, shipped["injection_well_pressures"][:3])
+    pressures = injection_pressures(ramped)
+    expected = np.interp(times, original, injection_pressures(shipped)[:3])
     assert np.allclose(pressures, expected)
+
+
+def test_ramp_points_keep_the_well_open(shipped):
+    """Each sub-interval of the opening must take the boundary condition type of the
+    interval it subdivides; a ramp point inheriting the closed-well type would keep
+    the well shut for part of the opening hour."""
+    ramped = build_model_params(
+        CaseSpec(schedule_length=3, injection_ramp_steps=4),
+        SolverSpec(),
+        folder_name="unused",
+    )
+    for name, intervals in ramped["well_schedule"].items():
+        original = shipped["well_schedule"][name]
+        types = [interval.bc_type for interval in intervals]
+        assert types == [original[0].bc_type] + [original[1].bc_type] * 5
+
+
+def test_injection_temperature_reaches_every_injection_interval():
+    """Only the injected fluid changes temperature; the production well's values are
+    the shipped ones."""
+    params = build_model_params(
+        CaseSpec(injection_temperature=290.0), SolverSpec(), folder_name="unused"
+    )
+    shipped = build_model_params(CaseSpec(), SolverSpec(), folder_name="unused")
+    schedule = params["well_schedule"]
+    assert all(i.values["temperatures"] == 290.0 for i in schedule["injection_well"])
+    assert schedule["production_well"] == shipped["well_schedule"]["production_well"]
 
 
 def test_no_ramp_leaves_the_schedule_alone(shipped):
@@ -298,9 +331,9 @@ def test_injection_duration_appends_one_point_holding_the_last_pressure(
     times = params["time_manager"].schedule.get_array()
     assert np.array_equal(times[:-1], shipped_times)
     assert np.isclose(times[-1], shipped_times[1] + 30 * pp.YEAR)
-    assert params["injection_well_pressures"] == [
-        *shipped["injection_well_pressures"],
-        shipped["injection_well_pressures"][-1],
+    assert injection_pressures(params) == [
+        *injection_pressures(shipped),
+        injection_pressures(shipped)[-1],
     ]
 
 

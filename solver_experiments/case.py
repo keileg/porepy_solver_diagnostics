@@ -20,6 +20,7 @@ from porepy.applications.discretizations.flux_discretization import (
 )
 from porepy.examples.geothermal_reservoir import (
     GeothermalReservoirWellBCs,
+    WellInterval,
     set_model_params,
     set_solver_params,
 )
@@ -68,10 +69,10 @@ class CaseSpec:
     Parameters:
         injection_temperature: Temperature of the injected fluid [K]. The rock is
             hotter, so lowering this raises the thermal stress at the injector.
-        injection_pressure_scale: Multiplies the injection-phase entries of the well
-            pressure protocol (the entries after well opening), leaving the
-            closed-well initialisation entries alone. Scales the overpressure driving
-            fracture opening and shear.
+        injection_pressure_scale: Multiplies the injection well's pressure targets
+            after the opening, leaving the initialisation and the pressure at the
+            opening itself alone. Scales the overpressure driving fracture opening and
+            shear.
         lithostatic_multipliers: Per-axis multipliers of the lithostatic stress, i.e.
             the in-situ stress anisotropy, each applied to the boundary faces normal to
             its axis. Both fractures have unit normals (+-0.5, -+0.5, +-0.707), so x
@@ -93,8 +94,8 @@ class CaseSpec:
         units: Which of :data:`UNIT_SYSTEMS` the model is posed in.
         injection_duration: Time from the well opening to the end of the run [s].
             `None` keeps the shipped schedule, which ends 100 days after the opening.
-            A longer duration appends one schedule point, holding the last injection
-            pressure, so thermal effects have time to build up.
+            A longer duration appends one schedule point, holding the last well
+            values, so thermal effects have time to build up.
         well_depth: Depth of both wells' lower ends, as a fraction of the domain depth.
             The shipped wells reach 0.8 and cross their fracture at 0.6, leaving two
             dead-end cells below each crossing whose temperatures the linear system
@@ -257,7 +258,6 @@ def build_model_params(
             "pvd_file": restart_from / "data.pvd",
             "times_file": restart_from / "times.json",
         }
-    params["injection_well_temperatures"] = case.injection_temperature
     params["lithostatic_stress_multipliers"] = np.asarray(
         case.lithostatic_multipliers, dtype=float
     )
@@ -266,8 +266,8 @@ def build_model_params(
         params["meshing_arguments"]["cell_size"] = case.cell_size
     if case.cell_size_fracture is not None:
         params["meshing_arguments"]["cell_size_fracture"] = case.cell_size_fracture
-    schedule, pressures = _schedule_and_pressures(case, params)
-    params["injection_well_pressures"] = pressures
+    schedule = _schedule_times(case, params)
+    params["well_schedule"] = _well_schedule(case, params, schedule)
     params["time_manager"] = _time_manager(solver, params, schedule)
     if solver.cap_to_bounds:
         params["variable_bounds"] = dict(ADMISSIBILITY_BOUNDS)
@@ -282,39 +282,23 @@ def _set_solid_value(params: dict, name: str, value: float) -> None:
     params["material_constants"]["solid"] = replace(solid, **{name: value})
 
 
-def _schedule_and_pressures(
-    case: CaseSpec, params: dict
-) -> tuple[np.ndarray, list[float]]:
-    """Return the time schedule and the matching well pressure protocol.
-
-    The two are built together because the protocol carries one value per schedule
-    point: inserting ramp points means interpolating the protocol onto them.
-    Interpolating rather than inventing values keeps the pressure the well sees at any
-    given time exactly as shipped, so a ramped run differs from the baseline only in
-    where the time stepper is forced to stop.
-
-    """
-    times = _shipped_times(case, params)
-    pressures = _scaled_pressures(case, params)
-    times, pressures = _with_ramp_points(case, times, pressures)
+def _schedule_times(case: CaseSpec, params: dict) -> np.ndarray:
+    """Return the time schedule: the shipped one, truncated, ramped, shortened and
+    extended as the case asks."""
+    times = _with_ramp_points(case, _shipped_times(case, params))
     if case.end_time_fraction < 1.0:
         times = times.copy()
         times[-1] = times[-2] + case.end_time_fraction * (times[-1] - times[-2])
-        pressures = _interpolated(
-            times, _shipped_times(case, params), _scaled_pressures(case, params)
-        )
     if case.injection_duration is not None:
-        times, pressures = _extended_injection(case, params, times, pressures)
-    return times, pressures
+        times = _extended_injection(case, params, times)
+    return times
 
 
-def _extended_injection(
-    case: CaseSpec, params: dict, times: np.ndarray, pressures: list[float]
-) -> tuple[np.ndarray, list[float]]:
+def _extended_injection(case: CaseSpec, params: dict, times: np.ndarray) -> np.ndarray:
     """Append a schedule point ending the run `injection_duration` after the opening.
 
-    The well opens at the second shipped schedule point. The appended point holds the
-    last injection pressure, so the extension changes the run only by its length.
+    The well opens at the second shipped schedule point. The well values are held
+    beyond the shipped schedule, so the extension changes the run only by its length.
 
     """
     opening = _shipped_times(case, params)[1]
@@ -324,7 +308,7 @@ def _extended_injection(
             "An injection duration extends the full shipped schedule, and must end "
             "after it."
         )
-    return np.append(times, end), [*pressures, pressures[-1]]
+    return np.append(times, end)
 
 
 def _shipped_times(case: CaseSpec, params: dict) -> np.ndarray:
@@ -333,24 +317,7 @@ def _shipped_times(case: CaseSpec, params: dict) -> np.ndarray:
     return np.asarray(schedule, dtype=float)[: case.schedule_length]
 
 
-def _scaled_pressures(case: CaseSpec, params: dict) -> list[float]:
-    """Scale the injection-phase entries of the well pressure protocol.
-
-    The first two entries drive the closed-well initialisation and are left alone: the
-    well is on a Neumann condition then, so scaling them would change nothing while
-    making the protocol harder to read.
-
-    """
-    pressures = list(params["injection_well_pressures"])[: case.schedule_length]
-    return [
-        p * case.injection_pressure_scale if i >= 2 else p
-        for i, p in enumerate(pressures)
-    ]
-
-
-def _with_ramp_points(
-    case: CaseSpec, times: np.ndarray, pressures: list[float]
-) -> tuple[np.ndarray, list[float]]:
+def _with_ramp_points(case: CaseSpec, times: np.ndarray) -> np.ndarray:
     """Subdivide the interval in which the well opens into equal sub-intervals.
 
     The well is held closed until the second schedule point, so the interval that
@@ -358,17 +325,73 @@ def _with_ramp_points(
 
     """
     if case.injection_ramp_steps <= 1 or times.size < 3:
-        return times, pressures
+        return times
     interior = np.linspace(times[1], times[2], case.injection_ramp_steps + 1)[1:-1]
-    ramped = np.concatenate([times[:2], interior, times[2:]])
-    return ramped, _interpolated(ramped, times, pressures)
+    return np.concatenate([times[:2], interior, times[2:]])
 
 
-def _interpolated(
-    new_times: np.ndarray, times: np.ndarray, pressures: list[float]
-) -> list[float]:
-    """Sample a well pressure protocol at new time points."""
-    return [float(value) for value in np.interp(new_times, times, pressures)]
+def _well_schedule(
+    case: CaseSpec, params: dict, times: np.ndarray
+) -> dict[str, list[WellInterval]]:
+    """Return the well schedules of the case, with one interval per schedule point.
+
+    The shipped schedules start an interval at every point of the time schedule.
+    Sampling them at the case's points, rather than inventing values, keeps the well
+    values at any given time exactly as shipped, so a ramped or shortened run differs
+    from the baseline only in where the time stepper is forced to stop.
+
+    """
+    protocols = dict(params["well_schedule"])
+    protocols["injection_well"] = _injection_protocol(case, protocols["injection_well"])
+    return {name: _sampled(intervals, times) for name, intervals in protocols.items()}
+
+
+def _injection_protocol(
+    case: CaseSpec, intervals: list[WellInterval]
+) -> list[WellInterval]:
+    """Scale the injection pressure targets and set the injection temperature.
+
+    The first two intervals, the closed-well initialisation and the opening, keep
+    their pressures: the scaling acts on the targets the pressure ramps towards once
+    the well is open, so the opening starts from the shipped pressure.
+
+    """
+
+    def modified(i: int, interval: WellInterval) -> WellInterval:
+        scale = case.injection_pressure_scale if i >= 2 else 1.0
+        values = {
+            **interval.values,
+            "pressures": scale * interval.values["pressures"],
+            "temperatures": case.injection_temperature,
+        }
+        return replace(interval, values=values)
+
+    return [modified(i, interval) for i, interval in enumerate(intervals)]
+
+
+def _sampled(intervals: list[WellInterval], times: np.ndarray) -> list[WellInterval]:
+    """Sample a well schedule at new interval starts.
+
+    Values are interpolated linearly between the old starts, as the model does, and
+    held beyond the last one. Each new interval takes the boundary condition type of
+    the old interval its start lies in.
+
+    """
+    starts = np.array([interval.start for interval in intervals])
+    owners = np.searchsorted(starts, times, side="right") - 1
+
+    def value(name: str, time: float) -> float:
+        samples = [interval.values[name] for interval in intervals]
+        return float(np.interp(time, starts, samples))
+
+    return [
+        WellInterval(
+            start=float(time),
+            values={name: value(name, time) for name in intervals[owner].values},
+            bc_type=intervals[owner].bc_type,
+        )
+        for time, owner in zip(times, owners)
+    ]
 
 
 def _time_manager(
