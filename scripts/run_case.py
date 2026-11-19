@@ -28,6 +28,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--schedule-length", type=int)
     parser.add_argument("--end-time-fraction", type=float)
     parser.add_argument("--injection-ramp-steps", type=int)
+    parser.add_argument(
+        "--injection-duration", type=float, help="From the well opening, in seconds."
+    )
     parser.add_argument("--linear-backend")
     parser.add_argument("--row-equilibration", action="store_true")
     parser.add_argument("--nonlinear-solver")
@@ -35,6 +38,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--max-attempts", type=int)
     parser.add_argument("--dt-min", type=float)
     parser.add_argument("--divergence-atol", type=float)
+    parser.add_argument("--darcy-flux-discretization")
+    parser.add_argument("--differentiable-darcy", action="store_true")
+    parser.add_argument("--cap-to-bounds", action="store_true")
     parser.add_argument(
         "--restart-from",
         type=Path,
