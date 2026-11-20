@@ -51,6 +51,19 @@ def parse_arguments() -> argparse.Namespace:
         help="Results directory of an earlier run to resume from, instead of starting "
         "from the initial condition.",
     )
+    parser.add_argument(
+        "--save-state-at",
+        type=float,
+        nargs="+",
+        default=(),
+        help="Simulation times [s] at which to save the full model state.",
+    )
+    parser.add_argument(
+        "--restart-state",
+        type=Path,
+        help="A state_<time>s.npz saved by --save-state-at in a run of the same case, "
+        "to start from.",
+    )
     parser.add_argument("--results", type=Path, default=RESULTS)
     return parser.parse_args()
 
@@ -62,7 +75,8 @@ def build_specs(arguments: argparse.Namespace) -> tuple[CaseSpec, SolverSpec]:
         for name, value in vars(arguments).items()
         if value not in (None, False)
     }
-    given.pop("restart_from", None)
+    for run_option in ("restart_from", "save_state_at", "restart_state"):
+        given.pop(run_option, None)
     case_fields = set(CaseSpec.__dataclass_fields__)
     solver_fields = set(SolverSpec.__dataclass_fields__)
     case_arguments = {
@@ -88,10 +102,17 @@ def main() -> None:
     arguments = parse_arguments()
     case, solver = build_specs(arguments)
     name = f"{case.case_id}__{solver.solver_id}"
-    if arguments.restart_from is not None:
+    if arguments.restart_from is not None or arguments.restart_state is not None:
         name += "__restarted"
     directory = arguments.results / name
-    metrics = run_case(case, solver, directory, restart_from=arguments.restart_from)
+    metrics = run_case(
+        case,
+        solver,
+        directory,
+        restart_from=arguments.restart_from,
+        save_state_at=arguments.save_state_at,
+        restart_state=arguments.restart_state,
+    )
     print(
         f"{case.case_id} / {solver.solver_id}: "
         f"{'success' if metrics.success else 'FAILED'} "

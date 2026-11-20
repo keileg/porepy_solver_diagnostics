@@ -12,7 +12,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import porepy as pp
@@ -27,6 +27,7 @@ from .case import (
 )
 from .instrumentation import AssemblyTimers, count_capped_dofs, instrument_assembly
 from .metrics import RunMetrics, collect_metrics
+from .restart import SaveStateAt, load_saved_state
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,8 @@ def run_case(
     solver: SolverSpec,
     output_directory: Path,
     restart_from: Path | None = None,
+    save_state_at: Sequence[float] = (),
+    restart_state: Path | None = None,
 ) -> RunMetrics:
     """Run one case with one solver configuration and write its metrics.
 
@@ -47,6 +50,11 @@ def run_case(
         restart_from: Results directory of an earlier run to resume from, so that a
             single hard time step can be studied without paying for everything before
             it. `None` starts from the initial condition.
+        save_state_at: Simulation times [s] at which to save the full model state
+            into `output_directory` (:class:`~solver_experiments.restart.SaveStateAt`).
+        restart_state: A state saved that way, by a run of the same case, to start
+            from instead of the initial condition. Unlike `restart_from`, it restores
+            every value the model holds, not only the exported variables.
 
     Returns:
         The metrics of the run, also written to `metrics.json`.
@@ -64,6 +72,8 @@ def run_case(
 
     t_0 = time.time()
     model.prepare_simulation()
+    if restart_state is not None:
+        load_saved_state(model, restart_state, case.case_id)
     timers.prepare_time = time.time() - t_0
     timers.extra = _model_size(model)
 
@@ -77,6 +87,10 @@ def run_case(
         _runner_params(solver, model),
         time_stepper=_time_stepper(model, solver, recorder),
         nonlinear_solver=nonlinear_solver,
+        early_stop_criteria=[
+            SaveStateAt(save_time, output_directory, case.case_id)
+            for save_time in save_state_at
+        ],
     )
 
     success, failure_reason = True, None
