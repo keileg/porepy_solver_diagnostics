@@ -192,6 +192,10 @@ class SolverSpec:
         iteration_target: Number of Newton iterations the time stepper aims at, with
             dt scaled by the distance from it (``ScaledTargetNonlinearIterations``).
             `None` keeps the shipped rule: a fixed factor outside 6-10 iterations.
+        opening_step: Length of the first time step after the wells open [s]. The
+            stepper stops at its end instead of at the schedule points inside it, while
+            the wells still follow the full schedule, interpolated at the end of each
+            step. `None` keeps the stepper on every schedule point.
 
     """
 
@@ -213,6 +217,7 @@ class SolverSpec:
     cap_to_bounds: bool = False
     telemetry_verbosity: int = 1
     iteration_target: int | None = None
+    opening_step: float | None = None
     solver_options: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -268,7 +273,9 @@ def build_model_params(
         params["meshing_arguments"]["cell_size_fracture"] = case.cell_size_fracture
     schedule = _schedule_times(case, params)
     params["well_schedule"] = _well_schedule(case, params, schedule)
-    params["time_manager"] = _time_manager(solver, params, schedule)
+    params["time_manager"] = _time_manager(
+        solver, params, _stopping_points(solver, schedule)
+    )
     if solver.cap_to_bounds:
         params["variable_bounds"] = dict(ADMISSIBILITY_BOUNDS)
     params["darcy_flux_discretization"] = solver.darcy_flux_discretization
@@ -392,6 +399,23 @@ def _sampled(intervals: list[WellInterval], times: np.ndarray) -> list[WellInter
         )
         for time, owner in zip(times, owners)
     ]
+
+
+def _stopping_points(solver: SolverSpec, schedule: np.ndarray) -> np.ndarray:
+    """Return the times the stepper must stop at: the schedule, with the first step
+    after the opening set to `solver.opening_step` if given.
+
+    The wells open at the second schedule point.
+
+    """
+    if solver.opening_step is None:
+        return schedule
+    opening = schedule[1]
+    end_of_step = opening + solver.opening_step
+    if end_of_step > schedule[-1]:
+        raise ValueError("The opening step must end within the schedule.")
+    inside_step = (schedule > opening) & (schedule < end_of_step)
+    return np.union1d(schedule[~inside_step], [end_of_step])
 
 
 def _time_manager(

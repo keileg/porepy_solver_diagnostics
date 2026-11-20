@@ -449,3 +449,36 @@ def test_iteration_target_replaces_the_range_rule() -> None:
         (constraint,) = interval.constraints
         assert isinstance(constraint, pp.time_stepper.ScaledTargetNonlinearIterations)
         assert constraint.target_iterations == 8
+
+
+@pytest.mark.parametrize("opening_step", [4 * pp.HOUR, pp.DAY, 10 * pp.DAY])
+def test_opening_step_changes_only_where_the_stepper_stops(shipped, opening_step):
+    """A longer first step after the opening must not change the well protocol.
+
+    The well values are interpolated at the end of each step, so dropping stopping
+    points only lengthens the step. If the well schedule were rebuilt from the
+    stepper's points instead, the pressures would be interpolated between fewer points
+    and the sweep would change the physics along with the step.
+
+    """
+    params = build_model_params(
+        CaseSpec(), SolverSpec(opening_step=opening_step), folder_name="unused"
+    )
+    original = shipped["time_manager"].schedule.get_array()
+    opening = original[1]
+    expected = np.union1d(
+        original[(original <= opening) | (original > opening + opening_step)],
+        [opening + opening_step],
+    )
+    times = params["time_manager"].schedule.get_array()
+    assert np.allclose(times, expected)
+    assert params["well_schedule"] == shipped["well_schedule"]
+
+
+def test_opening_step_shorter_than_the_first_interval_adds_a_stop(shipped):
+    params = build_model_params(
+        CaseSpec(), SolverSpec(opening_step=900.0), folder_name="unused"
+    )
+    original = shipped["time_manager"].schedule.get_array()
+    times = params["time_manager"].schedule.get_array()
+    assert np.allclose(times, np.insert(original, 2, original[1] + 900.0))

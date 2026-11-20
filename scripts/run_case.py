@@ -37,6 +37,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--max-iterations", type=int)
     parser.add_argument("--max-attempts", type=int)
     parser.add_argument("--dt-min", type=float)
+    parser.add_argument("--opening-step", type=float)
     parser.add_argument("--divergence-atol", type=float)
     parser.add_argument("--darcy-flux-discretization")
     parser.add_argument("--differentiable-darcy", action="store_true")
