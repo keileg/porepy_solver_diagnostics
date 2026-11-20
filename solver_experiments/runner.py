@@ -69,7 +69,7 @@ def run_case(
 
     instrument_assembly(model, timers)
     recorder = _build_recorder(solver, telemetry_path, model)
-    linear_solver = build_case_linear_solver(solver)
+    linear_solver = build_case_linear_solver(solver, output_directory)
     nonlinear_solver = build_solver(model, solver, recorder, linear_solver)
     count_capped_dofs(nonlinear_solver, timers)
     runner = pp.ModelRunner(

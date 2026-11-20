@@ -39,6 +39,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--max-attempts", type=int)
     parser.add_argument("--dt-min", type=float)
     parser.add_argument("--opening-step", type=float)
+    parser.add_argument("--capture-window", type=float, nargs=2)
+    parser.add_argument("--telemetry-verbosity", type=int)
     parser.add_argument("--divergence-atol", type=float)
     parser.add_argument("--darcy-flux-discretization")
     parser.add_argument("--differentiable-darcy", action="store_true")
@@ -69,7 +71,9 @@ def build_specs(arguments: argparse.Namespace) -> tuple[CaseSpec, SolverSpec]:
         if name in case_fields
     }
     solver_arguments = {
-        name: value for name, value in given.items() if name in solver_fields
+        name: tuple(value) if name == "capture_window" else value
+        for name, value in given.items()
+        if name in solver_fields
     }
     return CaseSpec(**case_arguments), SolverSpec(**solver_arguments)
 

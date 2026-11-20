@@ -32,11 +32,14 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import porepy as pp
 import scipy.sparse as sps
+
+from .capture import LinearSystemCapture
 
 logger = logging.getLogger(__name__)
 
@@ -270,7 +273,10 @@ def _reject_substituted_backend(requested: str, actual: str) -> None:
 
 
 def build_linear_solver(
-    backend: str, row_equilibration: bool, options: dict[str, Any]
+    backend: str,
+    row_equilibration: bool,
+    options: dict[str, Any],
+    capture: tuple[Path, tuple[float, float]] | None = None,
 ) -> InstrumentedSolver:
     """Build the linear solver named by a :class:`~solver_experiments.case.SolverSpec`.
 
@@ -281,6 +287,8 @@ def build_linear_solver(
             with the system-AMG configuration of :mod:`.preconditioners`.
         row_equilibration: Whether to row-equilibrate before solving.
         options: Solver options, forwarded to the iterative solver only.
+        capture: Directory and time window for saving the solved systems (see
+            :class:`~solver_experiments.capture.LinearSystemCapture`), or `None`.
 
     Raises:
         ValueError: If the backend is not one of the known names.
@@ -314,4 +322,6 @@ def build_linear_solver(
         raise ValueError(f"Unknown linear solver backend {backend!r}; known: {known}")
     if row_equilibration:
         solver = RowEquilibratedSolver(solver)
+    if capture is not None:
+        solver = LinearSystemCapture(solver, *capture)
     return InstrumentedSolver(solver)

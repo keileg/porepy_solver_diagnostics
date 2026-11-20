@@ -489,3 +489,8 @@ def test_friction_coefficient_reaches_the_solid() -> None:
         CaseSpec(friction_coefficient=1.0), SolverSpec(), folder_name="unused"
     )
     assert params["material_constants"]["solid"].friction_coefficient == 1.0
+
+
+def test_capturing_systems_does_not_rename_the_run() -> None:
+    """Capture only observes, so a captured run must share its id with the plain one."""
+    assert SolverSpec(capture_window=(0.0, 1.0)).solver_id == SolverSpec().solver_id

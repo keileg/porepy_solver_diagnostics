@@ -199,6 +199,10 @@ class SolverSpec:
             stepper stops at its end instead of at the schedule points inside it, while
             the wells still follow the full schedule, interpolated at the end of each
             step. `None` keeps the stepper on every schedule point.
+        capture_window: Simulation times `(start, end)`: every linear system solved
+            for a time in `(start, end]` is saved, with its row and column map, for
+            offline analysis (:mod:`~solver_experiments.capture`). `None` saves none.
+            It does not change the run, so it is left out of the solver id.
 
     """
 
@@ -221,6 +225,7 @@ class SolverSpec:
     telemetry_verbosity: int = 1
     iteration_target: int | None = None
     opening_step: float | None = None
+    capture_window: tuple[float, float] | None = None
     solver_options: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -230,7 +235,7 @@ class SolverSpec:
         parts = [
             f"{name}={getattr(self, name)}"
             for name in self.__dataclass_fields__
-            if name != "solver_options"
+            if name not in ("solver_options", "capture_window")
             and getattr(self, name) != getattr(default, name)
         ]
         return "shipped" if not parts else "_".join(parts)
@@ -629,10 +634,20 @@ def build_solver(model, solver: SolverSpec, telemetry, linear_solver):
     )
 
 
-def build_case_linear_solver(solver: SolverSpec):
-    """Build the (possibly wrapped) linear solver for one run."""
+def build_case_linear_solver(solver: SolverSpec, output_directory: Path):
+    """Build the (possibly wrapped) linear solver for one run.
+
+    Captured linear systems go to ``linear_systems`` in `output_directory`.
+
+    """
+    capture = (
+        None
+        if solver.capture_window is None
+        else (output_directory / "linear_systems", solver.capture_window)
+    )
     return build_linear_solver(
         backend=solver.linear_backend,
         row_equilibration=solver.row_equilibration,
         options=solver.solver_options,
+        capture=capture,
     )
