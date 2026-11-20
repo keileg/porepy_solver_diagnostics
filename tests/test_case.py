@@ -222,6 +222,27 @@ def test_global_criteria_keep_the_shipped_tolerances() -> None:
         assert params[key] == shipped[key]
 
 
+def test_increment_tolerance_changes_only_the_increment_test() -> None:
+    """A looser increment test must leave the residual test as shipped, since the
+    residual is then all that decides convergence; and it must not be dropped
+    silently under the block-wise criteria, which replace the global tolerances."""
+    from porepy.examples.geothermal_reservoir import set_solver_params
+
+    from solver_experiments.case import build_solver_params
+
+    params = build_solver_params(SolverSpec(increment_atol=1e-5))
+    assert params["nl_convergence_inc_atol"] == 1e-5
+    assert (
+        params["nl_convergence_res_atol"]
+        == set_solver_params()["nl_convergence_res_atol"]
+    )
+    with pytest.raises(ValueError, match="global criteria only"):
+        build_solver_params(
+            SolverSpec(convergence_criteria="blockwise", increment_atol=1e-5),
+            model=_StubModel(),
+        )
+
+
 class _StubModel:
     """Enough of a model for the block-wise metrics, which only wrap and index."""
 

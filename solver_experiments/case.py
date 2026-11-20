@@ -170,6 +170,12 @@ class SolverSpec:
             variable block against its own magnitude, so that a block is not exempted
             from the test by being small in the units it happens to be posed in. See
             :mod:`~solver_experiments.convergence`.
+        increment_atol: Tolerance of the ``"global"`` increment test, on the
+            root-mean-square of the whole increment vector. `None` keeps the shipped
+            1e-7. The residual test is unchanged, so a looser value only stops Newton
+            from iterating on once the residual is met, as it does when a near-singular
+            mode (e.g. the temperature of a shut-in well column) moves the iterate by
+            more than the tolerance without changing the residual.
         convergence_rtol: Factor by which each block must shrink, under
             ``"blockwise"``.
         convergence_atol: Floor below which a block counts as converged whatever its
@@ -220,6 +226,7 @@ class SolverSpec:
     dt_max: float | None = None
     divergence_atol: float = 1e12
     convergence_criteria: str = "global"
+    increment_atol: float | None = None
     convergence_rtol: float = 1e-6
     convergence_atol: float = 1e-10
     divergence_bound: float = 1e6
@@ -578,11 +585,15 @@ def build_solver_params(solver: SolverSpec, model=None) -> dict:
         params.pop("global_line_search")
         params.pop("local_line_search")
     if solver.convergence_criteria == "blockwise":
+        if solver.increment_atol is not None:
+            raise ValueError("increment_atol applies to the global criteria only.")
         _set_blockwise_criteria(params, solver, model)
     elif solver.convergence_criteria != "global":
         raise ValueError(
             f"Unknown convergence criteria {solver.convergence_criteria!r}."
         )
+    elif solver.increment_atol is not None:
+        params["nl_convergence_inc_atol"] = solver.increment_atol
     return params
 
 

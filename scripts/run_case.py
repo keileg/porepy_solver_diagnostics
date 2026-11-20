@@ -43,6 +43,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--capture-window", type=float, nargs=2)
     parser.add_argument("--telemetry-verbosity", type=int)
     parser.add_argument("--divergence-atol", type=float)
+    parser.add_argument("--increment-atol", type=float)
     parser.add_argument("--darcy-flux-discretization")
     parser.add_argument("--differentiable-darcy", action="store_true")
     parser.add_argument("--cap-to-bounds", action="store_true")
