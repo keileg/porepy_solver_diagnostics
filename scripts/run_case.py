@@ -103,10 +103,12 @@ def main() -> None:
     )
     arguments = parse_arguments()
     case, solver = build_specs(arguments)
-    name = f"{case.case_id}__{solver.solver_id}"
+    # One level per id: joined, the two exceed the file-name limit of 255 bytes once a
+    # handful of parameters differ from the shipped ones.
+    solver_name = solver.solver_id
     if arguments.restart_from is not None or arguments.restart_state is not None:
-        name += "__restarted"
-    directory = arguments.results / name
+        solver_name += "__restarted"
+    directory = arguments.results / case.case_id / solver_name
     metrics = run_case(
         case,
         solver,
