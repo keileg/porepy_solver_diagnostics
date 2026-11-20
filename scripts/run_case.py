@@ -26,6 +26,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--friction-coefficient", type=float)
     parser.add_argument("--cell-size", type=float)
     parser.add_argument("--cell-size-fracture", type=float)
+    parser.add_argument("--cell-size-well", type=float)
     parser.add_argument("--schedule-length", type=int)
     parser.add_argument("--end-time-fraction", type=float)
     parser.add_argument("--injection-ramp-steps", type=int)

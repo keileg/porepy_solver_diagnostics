@@ -18,6 +18,7 @@ from solver_experiments.case import (
     ADMISSIBILITY_BOUNDS,
     CaseSpec,
     SolverSpec,
+    build_model,
     build_model_params,
 )
 
@@ -494,3 +495,27 @@ def test_friction_coefficient_reaches_the_solid() -> None:
 def test_capturing_systems_does_not_rename_the_run() -> None:
     """Capture only observes, so a captured run must share its id with the plain one."""
     assert SolverSpec(capture_window=(0.0, 1.0)).solver_id == SolverSpec().solver_id
+
+
+def test_well_cell_size_refines_only_the_wells(shipped) -> None:
+    params = build_model_params(
+        CaseSpec(cell_size_well=10.0), SolverSpec(), folder_name="unused"
+    )
+    assert params["well_meshing_arguments"]["cell_size"] == 10.0
+    assert params["meshing_arguments"] == shipped["meshing_arguments"]
+
+
+@pytest.mark.parametrize(("cell_size", "num_cells"), [(None, 8), (10.0, 80)])
+def test_wells_are_meshed_with_the_requested_cell_size(
+    tmp_path, monkeypatch, cell_size, num_cells
+) -> None:
+    """PorePy's well meshing ignores the well cell size (gmsh sizes points, not
+    lines), which the harness works around. A failure means the requested size no
+    longer reaches the mesh."""
+    monkeypatch.chdir(tmp_path)  # gmsh writes its mesh files to the working directory
+    model = build_model(
+        CaseSpec(cell_size_well=cell_size), SolverSpec(), folder_name="viz"
+    )
+    model.set_geometry()
+    wells = [sd for sd in model.mdg.subdomains(dim=1) if model.is_well_grid(sd)]
+    assert [sd.num_cells for sd in wells] == [num_cells, num_cells]

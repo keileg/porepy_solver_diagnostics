@@ -13,8 +13,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
+import gmsh
 import numpy as np
 import porepy as pp
+import porepy.fracs.well_network as well_network
 from porepy.applications.discretizations.flux_discretization import (
     FluxDiscretization,
 )
@@ -84,6 +86,8 @@ class CaseSpec:
             keeps them in stick, which takes the contact out of a study of the wells.
         cell_size: Matrix mesh size [m].
         cell_size_fracture: Fracture mesh size [m].
+        cell_size_well: Cell size along the wells [m]. `None` keeps the shipped
+            meshing, which gives each well 8 cells of 100 m.
         schedule_length: Number of entries of the shipped five-point time schedule to
             keep; 3 stops one hour after the well opens, 5 runs the full 100 days.
         end_time_fraction: Fraction of the final schedule interval to actually run.
@@ -112,6 +116,7 @@ class CaseSpec:
     friction_coefficient: float = 0.7
     cell_size: float | None = None
     cell_size_fracture: float | None = None
+    cell_size_well: float | None = None
     schedule_length: int = 5
     end_time_fraction: float = 1.0
     injection_ramp_steps: int = 1
@@ -280,6 +285,8 @@ def build_model_params(
         params["meshing_arguments"]["cell_size"] = case.cell_size
     if case.cell_size_fracture is not None:
         params["meshing_arguments"]["cell_size_fracture"] = case.cell_size_fracture
+    if case.cell_size_well is not None:
+        params["well_meshing_arguments"]["cell_size"] = case.cell_size_well
     schedule = _schedule_times(case, params)
     params["well_schedule"] = _well_schedule(case, params, schedule)
     params["time_manager"] = _time_manager(
@@ -464,6 +471,33 @@ def build_model(
     )
 
 
+class _WellCellSize:
+    """Mesh the wells with the cell size in `well_meshing_arguments`.
+
+    PorePy passes that size to gmsh on the well lines, but gmsh honours size
+    constraints on points only, so the wells keep gmsh's default spacing (100 m here)
+    whatever the parameter says. Setting the size also on the lines' end points, for
+    the duration of the well meshing, makes the parameter take effect.
+
+    """
+
+    def create_well_mesh(self) -> None:
+        original = well_network._set_mesh_size
+        well_network._set_mesh_size = _set_well_mesh_size_on_points
+        try:
+            super().create_well_mesh()  # type: ignore[misc]
+        finally:
+            well_network._set_mesh_size = original
+
+
+def _set_well_mesh_size_on_points(wells, cell_size: float) -> None:
+    lines = [(well.dim, tag) for well in wells for tag in well.tags]
+    points = gmsh.model.getBoundary(
+        lines, combined=False, oriented=False, recursive=True
+    )
+    gmsh.model.mesh.set_size(lines + list(points), cell_size)
+
+
 class _WellDepth:
     """Wells as shipped, but ending at the depth the case asks for."""
 
@@ -500,6 +534,8 @@ def _model_class(case: CaseSpec, solver: SolverSpec) -> type:
         raise ValueError(f"Unknown tangential contact {solver.tangential_contact!r}.")
     if case.well_depth != CaseSpec().well_depth:
         mixins.append(_WellDepth)
+    if case.cell_size_well is not None:
+        mixins.append(_WellCellSize)
     if solver.differentiable_darcy:
         mixins.append(pp.constitutive_laws.DarcysLawAd)
     if solver.darcy_flux_discretization != "mpfa":
