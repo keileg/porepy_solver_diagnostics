@@ -32,6 +32,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import resource
 import runpy
 import shutil
@@ -137,6 +138,17 @@ class Variant:
         freeze_well_upwind_after: Newton iteration of each main-run attempt after
             which the upwind directions in the wells and their interfaces stop being
             updated (see :func:`_freeze_well_upwind`). None updates them as usual.
+        cell_size_multiplier: Replace the script's ``cell_size_multiplier``; above 1 is
+            coarser. None keeps the script's value.
+        strain_rate: Replace the script's ``BOUNDARY_STRAIN_RATE`` [1/year]. None keeps
+            the script's value.
+        script_file: Copy the runscript from this file instead of from the pinned commit
+            or the Coso working tree, so that a series of runs uses one frozen version.
+        zero_rate_initialization: Set the boundary displacement rate to zero while the
+            model is initialised. The main run keeps its rate.
+        iteration_target: Replace the main run's time-step rule by
+            ``ScaledTargetNonlinearIterations`` aiming at this many Newton iterations
+            (see :func:`_use_scaled_iteration_target`). None keeps the script's rule.
         chop_well_temperature: Largest change of temperature, in K, that one Newton
             iteration of the main run may make in a well or junction cell (see
             :func:`_chop_well_temperature`). None leaves the increments as they are.
@@ -166,6 +178,11 @@ class Variant:
     restart_from: Path | None = None
     freeze_well_upwind_after: int | None = None
     chop_well_temperature: float | None = None
+    iteration_target: int | None = None
+    cell_size_multiplier: float | None = None
+    strain_rate: float | None = None
+    zero_rate_initialization: bool = False
+    script_file: Path | None = None
 
 
 @dataclass
@@ -256,10 +273,12 @@ def run(variant: Variant, directory: Path) -> RunRecord:
         The run record, also written to ``run.json``.
 
     """
-    tree = _snapshot_coso(directory)
+    tree = _snapshot_coso(directory, variant)
     record = RunRecord(variant=asdict(variant))
     if variant.restart_from is not None:
         _resume_time_stepping_at(tree, _restart_point(variant.restart_from))
+    if variant.iteration_target is not None:
+        _use_scaled_iteration_target(tree, variant.iteration_target)
     _install_hooks(variant, directory, record)
     try:
         _execute(tree / f"{variant.script}.py", directory)
@@ -280,8 +299,11 @@ def run(variant: Variant, directory: Path) -> RunRecord:
     return record
 
 
-def _snapshot_coso(directory: Path) -> Path:
+def _snapshot_coso(directory: Path, variant: Variant) -> Path:
     """Extract the pinned Coso tree into the run's directory and return its path.
+
+    A runscript that the pinned commit does not contain yet (a new, uncommitted one) is
+    copied from the repository's working tree.
 
     The script reads its data relative to its own directory and writes its output next
     to itself, so it runs from this private copy and leaves the repository untouched.
@@ -296,7 +318,42 @@ def _snapshot_coso(directory: Path) -> Path:
         capture_output=True,
     )
     subprocess.run(["tar", "-x", "-C", str(tree)], input=archive.stdout, check=True)
+    script = tree / f"{variant.script}.py"
+    if variant.script_file is not None:
+        shutil.copy(variant.script_file, script)
+    elif not script.exists():
+        shutil.copy(COSO_REPOSITORY / script.name, tree)
+    _set_runscript_constants(
+        script,
+        {
+            "cell_size_multiplier": variant.cell_size_multiplier,
+            "BOUNDARY_STRAIN_RATE": variant.strain_rate,
+        },
+    )
     return tree
+
+
+def _set_runscript_constants(script: Path, values: dict[str, float | None]) -> None:
+    """Rewrite module-level numeric constants of the private copy of a runscript.
+
+    Parameters:
+        script: The runscript in the run's own snapshot.
+        values: Constant name to new value; a None value leaves the constant alone.
+
+    Raises:
+        ValueError: If a constant to be changed is not assigned a plain number on a
+            line of its own, which would mean the change silently did not happen.
+
+    """
+    text = script.read_text()
+    for name, value in values.items():
+        if value is None:
+            continue
+        pattern = re.compile(rf"^{name} = [0-9.eE+-]+(?=\s|$)", re.MULTILINE)
+        text, count = pattern.subn(f"{name} = {value!r}", text, count=1)
+        if count != 1:
+            raise ValueError(f"{script.name} has no line '{name} = <number>'.")
+    script.write_text(text)
 
 
 def _execute(script: Path, directory: Path) -> None:
@@ -321,6 +378,11 @@ def _install_hooks(variant: Variant, directory: Path, record: RunRecord) -> None
     initialization_phase: list[_Phase] = []
 
     def instrumented_pipeline(model, *args, nonlinear_solver=None, **kwargs):
+        if variant.zero_rate_initialization:
+            kwargs["initialization_params"] = {
+                **kwargs.get("initialization_params", {}),
+                "boundary_displacement_velocity": 0.0,
+            }
         if variant.wells_to_first_fracture:
             _end_wells_at_first_fracture(model, variant.wells_to_first_fracture)
         if variant.cap:
@@ -788,6 +850,31 @@ def _resume_time_stepping_at(tree: Path, restart: dict[str, Any]) -> None:
         return time_stepper, initialization_stepper
 
     time_stepping.time_steppers_coso = resumed
+
+
+def _use_scaled_iteration_target(tree: Path, target: int) -> None:
+    """Let the main time stepper's intervals follow ``ScaledTargetNonlinearIterations``.
+
+    Only the rule after a converged step changes: the retry factor of each interval's
+    own constraint is kept, as are the intervals' step bounds and starting steps.
+
+    """
+    sys.path.insert(0, str(tree))
+    time_stepping = importlib.import_module("time_stepping")
+    build = time_stepping.time_steppers_coso
+
+    def with_scaled_target(*args, **kwargs):
+        time_stepper, initialization_stepper = build(*args, **kwargs)
+        for interval in time_stepper.time_manager.schedule.intervals:
+            (shipped,) = interval.constraints
+            interval.constraints = [
+                pp.time_stepper.ScaledTargetNonlinearIterations(
+                    target_iterations=target, retry_factor=shipped.retry_factor
+                )
+            ]
+        return time_stepper, initialization_stepper
+
+    time_stepping.time_steppers_coso = with_scaled_target
 
 
 def _start_from_saved_state(model, path: Path) -> None:
@@ -1576,7 +1663,9 @@ def _json_default(value: Any) -> Any:
 
 def _parse_arguments() -> tuple[Variant, Path]:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("script", choices=["runscript_1", "runscript_2", "runscript_3"])
+    parser.add_argument(
+        "script", choices=["runscript_1", "runscript_2", "runscript_3", "runscript_4"]
+    )
     parser.add_argument("directory", type=Path)
     parser.add_argument("--linear-solver", choices=LINEAR_SOLVERS, default="as_given")
     parser.add_argument("--cap", action="store_true")
@@ -1599,6 +1688,11 @@ def _parse_arguments() -> tuple[Variant, Path]:
     parser.add_argument("--save-state-at-days", type=float, nargs="+")
     parser.add_argument("--restart-from", type=Path)
     parser.add_argument("--freeze-well-upwind-after", type=int)
+    parser.add_argument("--iteration-target", type=int)
+    parser.add_argument("--cell-size-multiplier", type=float)
+    parser.add_argument("--strain-rate", type=float)
+    parser.add_argument("--zero-rate-initialization", action="store_true")
+    parser.add_argument("--script-file", type=Path)
     parser.add_argument("--chop-well-temperature", type=float)
     arguments = parser.parse_args()
     variant = Variant(
@@ -1635,6 +1729,11 @@ def _parse_arguments() -> tuple[Variant, Path]:
         else arguments.restart_from.resolve(),
         freeze_well_upwind_after=arguments.freeze_well_upwind_after,
         chop_well_temperature=arguments.chop_well_temperature,
+        iteration_target=arguments.iteration_target,
+        cell_size_multiplier=arguments.cell_size_multiplier,
+        strain_rate=arguments.strain_rate,
+        zero_rate_initialization=arguments.zero_rate_initialization,
+        script_file=arguments.script_file,
     )
     return variant, arguments.directory.resolve()
 
