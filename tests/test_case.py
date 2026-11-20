@@ -46,10 +46,10 @@ def test_default_spec_reproduces_the_shipped_example(shipped):
         shipped["lithostatic_stress_multipliers"],
         example["lithostatic_stress_multipliers"],
     )
-    assert (
-        shipped["material_constants"]["solid"].dilation_angle
-        == example["material_constants"]["solid"].dilation_angle
-    )
+    for constant in ("dilation_angle", "friction_coefficient"):
+        assert getattr(shipped["material_constants"]["solid"], constant) == getattr(
+            example["material_constants"]["solid"], constant
+        )
     assert shipped["meshing_arguments"] == example["meshing_arguments"]
 
 
@@ -482,3 +482,10 @@ def test_opening_step_shorter_than_the_first_interval_adds_a_stop(shipped):
     original = shipped["time_manager"].schedule.get_array()
     times = params["time_manager"].schedule.get_array()
     assert np.allclose(times, np.insert(original, 2, original[1] + 900.0))
+
+
+def test_friction_coefficient_reaches_the_solid() -> None:
+    params = build_model_params(
+        CaseSpec(friction_coefficient=1.0), SolverSpec(), folder_name="unused"
+    )
+    assert params["material_constants"]["solid"].friction_coefficient == 1.0

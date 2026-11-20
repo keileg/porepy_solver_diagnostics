@@ -80,6 +80,8 @@ class CaseSpec:
             the normal stress, and is the most direct way to push them towards slip.
         dilation_angle: Shear dilation angle [rad], the aperture-per-slip coupling
             that feeds the cubic law.
+        friction_coefficient: Coefficient of friction of the fractures. Raising it
+            keeps them in stick, which takes the contact out of a study of the wells.
         cell_size: Matrix mesh size [m].
         cell_size_fracture: Fracture mesh size [m].
         schedule_length: Number of entries of the shipped five-point time schedule to
@@ -107,6 +109,7 @@ class CaseSpec:
     injection_pressure_scale: float = 1.0
     lithostatic_multipliers: tuple[float, float, float] = (0.8, 1.2, 1.0)
     dilation_angle: float = 0.1
+    friction_coefficient: float = 0.7
     cell_size: float | None = None
     cell_size_fracture: float | None = None
     schedule_length: int = 5
@@ -267,6 +270,7 @@ def build_model_params(
         case.lithostatic_multipliers, dtype=float
     )
     _set_solid_value(params, "dilation_angle", case.dilation_angle)
+    _set_solid_value(params, "friction_coefficient", case.friction_coefficient)
     if case.cell_size is not None:
         params["meshing_arguments"]["cell_size"] = case.cell_size
     if case.cell_size_fracture is not None:
