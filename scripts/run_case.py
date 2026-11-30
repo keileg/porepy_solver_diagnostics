@@ -72,10 +72,11 @@ def parse_arguments() -> argparse.Namespace:
 
 def build_specs(arguments: argparse.Namespace) -> tuple[CaseSpec, SolverSpec]:
     """Build the case and solver specs from the given overrides."""
+    # Identity, not equality: a zero is a value, though `0.0 == False`.
     given = {
         name: value
         for name, value in vars(arguments).items()
-        if value not in (None, False)
+        if value is not None and value is not False
     }
     for run_option in ("restart_from", "save_state_at", "restart_state"):
         given.pop(run_option, None)
