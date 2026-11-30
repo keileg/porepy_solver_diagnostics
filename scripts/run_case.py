@@ -31,6 +31,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--end-time-fraction", type=float)
     parser.add_argument("--injection-ramp-steps", type=int)
     parser.add_argument("--well-drive-scale", type=float)
+    parser.add_argument("--thermal-gradient", type=float, help="In K/m.")
+    parser.add_argument("--fluid-thermal-expansion", type=float, help="In 1/K.")
     parser.add_argument(
         "--injection-duration", type=float, help="From the well opening, in seconds."
     )

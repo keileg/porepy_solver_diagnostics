@@ -117,6 +117,14 @@ class CaseSpec:
             behaviour; 0 opens both wells at that neutral pressure, so buoyancy and the
             reservoir alone decide which way they flow. A probe of how firmly the
             wellhead pressures set the flow direction, not a physical variant.
+        thermal_gradient: Geothermal gradient [K/m] of the initial and boundary
+            temperatures, from 293.15 K at the surface. Raising it makes the fluid
+            at the fractures much hotter than the wells' upper cells, so a well that
+            starts to produce warms and lightens its column strongly.
+        fluid_thermal_expansion: Thermal expansion coefficient of the water [1/K]. The
+            shipped value is water's at 20 C; at reservoir temperatures it is several
+            times larger, which sets how strongly a column's weight follows its
+            temperature.
 
     """
 
@@ -135,6 +143,8 @@ class CaseSpec:
     injection_duration: float | None = None
     well_depth: float = 0.8
     well_drive_scale: float = 1.0
+    thermal_gradient: float = 0.03
+    fluid_thermal_expansion: float = pp.fluid_values.water["thermal_expansion"]
 
     @property
     def case_id(self) -> str:
@@ -300,6 +310,11 @@ def build_model_params(
     )
     _set_solid_value(params, "dilation_angle", case.dilation_angle)
     _set_solid_value(params, "friction_coefficient", case.friction_coefficient)
+    fluid = params["material_constants"]["fluid"]
+    params["material_constants"]["fluid"] = replace(
+        fluid, thermal_expansion=case.fluid_thermal_expansion
+    )
+    params["thermal_gradient"] = case.thermal_gradient
     if case.cell_size is not None:
         params["meshing_arguments"]["cell_size"] = case.cell_size
     if case.cell_size_fracture is not None:

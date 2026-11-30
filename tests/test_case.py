@@ -586,3 +586,35 @@ def test_the_shipped_drive_adds_no_mixin() -> None:
         _ScaledWellDrive
         in _model_class(CaseSpec(well_drive_scale=0.1), SolverSpec()).__mro__
     )
+
+
+def test_geotherm_and_thermal_expansion_reach_the_model(tmp_path, monkeypatch) -> None:
+    """The initial well temperatures must follow the requested geotherm and the water
+    density must follow the requested thermal expansion. A failure means the case
+    labelled as hot is not, or that its columns do not lighten as asked."""
+    monkeypatch.chdir(tmp_path)
+    gradient, expansion = 0.25, 7.8745e-4
+    model = build_model(
+        CaseSpec(thermal_gradient=gradient, fluid_thermal_expansion=expansion),
+        SolverSpec(),
+        folder_name="viz",
+    )
+    model.prepare_simulation()
+    system = model.equation_system
+    for well in [sd for sd in model.mdg.subdomains(dim=1) if model.is_well_grid(sd)]:
+        temperature = system.evaluate(model.temperature([well]))
+        depth = -well.cell_centers[2]
+        assert np.allclose(temperature, 293.15 + gradient * depth)
+        pressure = model.units.convert_units(
+            system.evaluate(model.pressure([well])), "Pa", to_si=True
+        )
+        density = system.evaluate(model.fluid.density([well]))
+        reference = model.reference_variable_values
+        reference_pressure = model.units.convert_units(
+            reference.pressure, "Pa", to_si=True
+        )
+        expected = 998.2 * np.exp(
+            pp.fluid_values.water["compressibility"] * (pressure - reference_pressure)
+            - expansion * (temperature - reference.temperature)
+        )
+        assert np.allclose(density, model.units.convert_units(expected, "kg*m^-3"))
