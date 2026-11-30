@@ -67,6 +67,18 @@ def parse_arguments() -> argparse.Namespace:
         help="A state_<time>s.npz saved by --save-state-at in a run of the same case, "
         "to start from.",
     )
+    parser.add_argument(
+        "--initial-iterate",
+        type=Path,
+        help="A state_<time>s.npz of the same case whose solution starts the Newton "
+        "iteration of the first time step.",
+    )
+    parser.add_argument(
+        "--initial-iterate-scope",
+        choices=("all", "wells"),
+        default="all",
+        help="Take the saved solution for all variables, or for the wells only.",
+    )
     parser.add_argument("--results", type=Path, default=RESULTS)
     return parser.parse_args()
 
@@ -79,7 +91,13 @@ def build_specs(arguments: argparse.Namespace) -> tuple[CaseSpec, SolverSpec]:
         for name, value in vars(arguments).items()
         if value is not None and value is not False
     }
-    for run_option in ("restart_from", "save_state_at", "restart_state"):
+    for run_option in (
+        "restart_from",
+        "save_state_at",
+        "restart_state",
+        "initial_iterate",
+        "initial_iterate_scope",
+    ):
         given.pop(run_option, None)
     case_fields = set(CaseSpec.__dataclass_fields__)
     solver_fields = set(SolverSpec.__dataclass_fields__)
@@ -110,6 +128,8 @@ def main() -> None:
     solver_name = solver.solver_id
     if arguments.restart_from is not None or arguments.restart_state is not None:
         solver_name += "__restarted"
+    if arguments.initial_iterate is not None:
+        solver_name += f"__initial_iterate_{arguments.initial_iterate_scope}"
     directory = arguments.results / case.case_id / solver_name
     metrics = run_case(
         case,
@@ -118,6 +138,8 @@ def main() -> None:
         restart_from=arguments.restart_from,
         save_state_at=arguments.save_state_at,
         restart_state=arguments.restart_state,
+        initial_iterate=arguments.initial_iterate,
+        initial_iterate_scope=arguments.initial_iterate_scope,
     )
     print(
         f"{case.case_id} / {solver.solver_id}: "

@@ -27,7 +27,7 @@ from .case import (
 )
 from .instrumentation import AssemblyTimers, count_capped_dofs, instrument_assembly
 from .metrics import RunMetrics, collect_metrics
-from .restart import SaveStateAt, load_saved_state
+from .restart import SaveStateAt, load_saved_state, start_first_step_from
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,8 @@ def run_case(
     restart_from: Path | None = None,
     save_state_at: Sequence[float] = (),
     restart_state: Path | None = None,
+    initial_iterate: Path | None = None,
+    initial_iterate_scope: str = "all",
 ) -> RunMetrics:
     """Run one case with one solver configuration and write its metrics.
 
@@ -55,6 +57,12 @@ def run_case(
         restart_state: A state saved that way, by a run of the same case, to start
             from instead of the initial condition. Unlike `restart_from`, it restores
             every value the model holds, not only the exported variables.
+        initial_iterate: A state saved that way, by a run of the same case, whose
+            solution is the first Newton iterate of the run's first time step
+            (:func:`~solver_experiments.restart.start_first_step_from`). `None`
+            starts from the previous solution, as usual.
+        initial_iterate_scope: Which variables take the saved solution: ``"all"``, or
+            ``"wells"`` for the wells, their junctions and their interfaces.
 
     Returns:
         The metrics of the run, also written to `metrics.json`.
@@ -74,6 +82,10 @@ def run_case(
     model.prepare_simulation()
     if restart_state is not None:
         load_saved_state(model, restart_state, case.case_id)
+    if initial_iterate is not None:
+        start_first_step_from(
+            model, initial_iterate, case.case_id, initial_iterate_scope
+        )
     timers.prepare_time = time.time() - t_0
     timers.extra = _model_size(model)
 

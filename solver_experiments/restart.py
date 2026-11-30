@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import porepy as pp
 from porepy.applications.initialization.model_state_storage import ModelStateStorage
+from porepy.numerics.solvers.well_telemetry import find_well_topology
 
 from .metrics import provenance
 
@@ -105,6 +106,82 @@ def load_saved_state(model, path: Path, case_id: str) -> None:
         restart["time"],
         restart["dt"],
     )
+
+
+def start_first_step_from(model, path: Path, case_id: str, scope: str) -> None:
+    """Take the first Newton iterate of the run's first time step from a saved state.
+
+    A model starts every time step from its previous solution. For the first attempt of
+    the run's first step, that iterate is then overwritten by the saved state's
+    solution: of every variable (`scope` ``"all"``), or only of those on the wells,
+    their junctions and the interfaces of both (``"wells"``). The previous solution,
+    which the time derivatives refer to, is left alone, so the step poses the same
+    problem from another starting point. Retries and later steps start as usual.
+
+    Parameters:
+        model: The model, prepared for simulation, before its first time step.
+        path: A ``state_<time>s.npz`` saved by :class:`SaveStateAt`.
+        case_id: Identifier of the case the model computes.
+        scope: ``"all"`` or ``"wells"``.
+
+    Raises:
+        ValueError: If the state belongs to another case, the scope is unknown, or the
+            model has no wells to restrict to.
+
+    """
+    saved = saved_clock(path)
+    if saved["case_id"] != case_id:
+        raise ValueError(
+            f"The state {path} was saved for case {saved['case_id']!r}, "
+            f"not {case_id!r}."
+        )
+    with np.load(path) as archive:
+        arrays = {key: archive[key] for key in archive.files}
+    variables = _variables_in_scope(model, scope)
+    values = [_saved_solution(model, arrays, variable) for variable in variables]
+    initialize = model.initialize_nonlinear_solution
+
+    def initialize_from_saved_state() -> None:
+        initialize()
+        for variable, value in zip(variables, values):
+            model.equation_system.set_variable_values(
+                value, variables=[variable], iterate_index=0
+            )
+        model.initialize_nonlinear_solution = initialize
+        logger.info(
+            "First iterate of %d variables (%s) taken from %s.",
+            len(variables),
+            scope,
+            path,
+        )
+
+    model.initialize_nonlinear_solution = initialize_from_saved_state
+
+
+def _variables_in_scope(model, scope: str) -> list:
+    variables = list(model.equation_system.variables)
+    if scope == "all":
+        return variables
+    if scope != "wells":
+        raise ValueError(f"Unknown scope {scope!r}; use 'all' or 'wells'.")
+    topology = find_well_topology(model)
+    if topology is None:
+        raise ValueError("The model has no wells.")
+    domains = [*topology.wells, *topology.junctions, *topology.interfaces]
+    return [v for v in variables if any(v.domain is domain for domain in domains)]
+
+
+def _saved_solution(model, arrays: dict[str, np.ndarray], variable) -> np.ndarray:
+    """The saved state's solution (time step index 0) of one variable."""
+    if isinstance(variable.domain, pp.MortarGrid):
+        kind, grids = "intf", model.mdg.interfaces()
+    else:
+        kind, grids = "sd", model.mdg.subdomains()
+    index = next(i for i, grid in enumerate(grids) if grid is variable.domain)
+    key = ModelStateStorage._construct_key(
+        kind, index, pp.TIME_STEP_SOLUTIONS, variable.name, 0
+    )
+    return arrays[key]
 
 
 def saved_clock(path: Path) -> dict[str, Any]:

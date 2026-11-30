@@ -41,3 +41,12 @@ def test_a_zero_override_is_kept(run_case_script, monkeypatch) -> None:
 
 def test_absent_options_keep_the_shipped_specs(run_case_script, monkeypatch) -> None:
     assert specs(run_case_script, monkeypatch) == (CaseSpec(), SolverSpec())
+
+
+def test_initial_iterate_options_stay_out_of_the_specs(
+    run_case_script, monkeypatch
+) -> None:
+    """Run options must not reach the specs: the case id would change, or the spec
+    constructors would reject them."""
+    arguments = ("--initial-iterate", "state.npz", "--initial-iterate-scope", "wells")
+    assert specs(run_case_script, monkeypatch, *arguments) == (CaseSpec(), SolverSpec())
