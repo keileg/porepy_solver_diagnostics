@@ -82,6 +82,7 @@ def run_case(
     model.prepare_simulation()
     if restart_state is not None:
         load_saved_state(model, restart_state, case.case_id)
+        take_own_opening_step(model, solver)
     if initial_iterate is not None:
         start_first_step_from(
             model, initial_iterate, case.case_id, initial_iterate_scope
@@ -133,6 +134,24 @@ def run_case(
         json.dumps(metrics.as_dict(), indent=2, sort_keys=True, default=_json_default)
     )
     return metrics
+
+
+def take_own_opening_step(model, solver: SolverSpec) -> None:
+    """Make a run restarted at the well opening take its own first step there.
+
+    The clock of a saved state carries the step its run was about to take, which that
+    run's own opening step had already shortened. A run that sets another opening step
+    must start with it; otherwise the saved step stands.
+
+    Parameters:
+        model: The model, with a saved state just loaded.
+        solver: The configuration of the restarted run.
+
+    """
+    opening = model.params["well_schedule"]["injection_well"][1].start
+    at_opening = np.isclose(model.time_manager.time, opening, rtol=0.0, atol=1e-6)
+    if solver.opening_step is not None and at_opening:
+        model.time_manager.dt = solver.opening_step
 
 
 def _prepare_output_directory(output_directory: Path) -> Path:
