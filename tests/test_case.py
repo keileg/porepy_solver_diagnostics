@@ -540,3 +540,49 @@ def test_wells_are_meshed_with_the_requested_cell_size(
     model.set_geometry()
     wells = [sd for sd in model.mdg.subdomains(dim=1) if model.is_well_grid(sd)]
     assert [sd.num_cells for sd in wells] == [num_cells, num_cells]
+
+
+@pytest.mark.parametrize("scale", [0.0, 0.01, 1.0])
+def test_drive_scaling_acts_on_open_wells_pressures_only(scale: float) -> None:
+    """The scaled drive must leave closed wells and temperatures alone and move an open
+    well's wellhead pressure towards its shut-in value. A failure means the probe
+    changes something other than the drive."""
+    from porepy.examples.geothermal_reservoir import WellBCType
+
+    from solver_experiments.case import _ScaledWellDrive
+
+    class Schedule:
+        bc_type = WellBCType.DIRICHLET
+
+        def well_value(self, well_tag: str, variable: str) -> float:
+            return {"pressures": 9e6, "temperatures": 300.0}[variable]
+
+        def well_bc_type(self, well_tag: str) -> WellBCType:
+            return self.bc_type
+
+    class Scaled(_ScaledWellDrive, Schedule):
+        params = {"well_drive_scale": scale}
+
+        def _zero_flux_top_pressure(self, sd) -> float:
+            return 6e6
+
+        def _well_grid(self, well_tag: str):
+            return None
+
+    model = Scaled()
+    assert model.well_value("injection_well", "temperatures") == 300.0
+    assert model.well_value("injection_well", "pressures") == 6e6 + scale * 3e6
+    model.bc_type = WellBCType.NEUMANN
+    assert model.well_value("injection_well", "pressures") == 9e6
+
+
+def test_the_shipped_drive_adds_no_mixin() -> None:
+    """At scale 1 the model class must be the shipped one, so the baseline is
+    untouched by the probe's code."""
+    from solver_experiments.case import _model_class, _ScaledWellDrive
+
+    assert _ScaledWellDrive not in _model_class(CaseSpec(), SolverSpec()).__mro__
+    assert (
+        _ScaledWellDrive
+        in _model_class(CaseSpec(well_drive_scale=0.1), SolverSpec()).__mro__
+    )

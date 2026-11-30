@@ -15,6 +15,8 @@ from typing import Any, cast
 
 import gmsh
 import numpy as np
+import logging
+
 import porepy as pp
 import porepy.fracs.well_network as well_network
 from porepy.applications.discretizations.flux_discretization import (
@@ -22,6 +24,7 @@ from porepy.applications.discretizations.flux_discretization import (
 )
 from porepy.examples.geothermal_reservoir import (
     GeothermalReservoirWellBCs,
+    WellBCType,
     WellInterval,
     set_model_params,
     set_solver_params,
@@ -29,6 +32,8 @@ from porepy.examples.geothermal_reservoir import (
 
 from .convergence import RowScaledEquationMetric
 from .linear_solvers import build_linear_solver
+
+logger = logging.getLogger(__name__)
 
 
 UNIT_SYSTEMS = {
@@ -106,6 +111,12 @@ class CaseSpec:
             The shipped wells reach 0.8 and cross their fracture at 0.6, leaving two
             dead-end cells below each crossing whose temperatures the linear system
             barely separates. 0.6 ends the wells at the crossing instead.
+        well_drive_scale: Multiplies each open well's drive: its wellhead pressure
+            target minus its shut-in wellhead pressure, the pressure at which the
+            column it opens with would not flow through the wellhead. 1 is the shipped
+            behaviour; 0 opens both wells at that neutral pressure, so buoyancy and the
+            reservoir alone decide which way they flow. A probe of how firmly the
+            wellhead pressures set the flow direction, not a physical variant.
 
     """
 
@@ -123,6 +134,7 @@ class CaseSpec:
     units: str = "shipped"
     injection_duration: float | None = None
     well_depth: float = 0.8
+    well_drive_scale: float = 1.0
 
     @property
     def case_id(self) -> str:
@@ -303,6 +315,7 @@ def build_model_params(
         params["variable_bounds"] = dict(ADMISSIBILITY_BOUNDS)
     params["darcy_flux_discretization"] = solver.darcy_flux_discretization
     params["well_depth"] = case.well_depth
+    params["well_drive_scale"] = case.well_drive_scale
     return params
 
 
@@ -524,6 +537,69 @@ class _WellDepth:
         ]
 
 
+class _ScaledWellDrive:
+    """Wellhead pressures driving the open wells `well_drive_scale` times as hard.
+
+    A well's drive is its wellhead pressure target minus its shut-in wellhead pressure,
+    the pressure at which the column it opens with would not flow through its top face.
+    The shut-in pressure is computed from the state the well opens from, the previous
+    time step's solution, when the well is first found open, and kept from then on.
+
+    """
+
+    params: dict
+    mdg: pp.MixedDimensionalGrid
+    nd: int
+    units: pp.Units
+    equation_system: pp.ad.EquationSystem
+    fluid: Any
+    pressure: Any
+    well_network: Any
+    is_well_grid: Any
+
+    def well_value(self, well_tag: str, variable: str) -> float:
+        value = super().well_value(well_tag, variable)  # type: ignore[misc]
+        if variable != "pressures":
+            return value
+        if self.well_bc_type(well_tag) != WellBCType.DIRICHLET:  # type: ignore[attr-defined]
+            return value
+        shut_in = self._shut_in_wellhead_pressure(well_tag)
+        return shut_in + self.params["well_drive_scale"] * (value - shut_in)
+
+    def _shut_in_wellhead_pressure(self, well_tag: str) -> float:
+        """The wellhead pressure [Pa] giving no flux through the well's top face."""
+        cache = self.__dict__.setdefault("_shut_in_wellhead_pressures", {})
+        if well_tag not in cache:
+            cache[well_tag] = self._zero_flux_top_pressure(self._well_grid(well_tag))
+            logger.info(
+                "Shut-in wellhead pressure of %s: %.6e Pa.", well_tag, cache[well_tag]
+            )
+        return cache[well_tag]
+
+    def _well_grid(self, well_tag: str) -> pp.Grid:
+        return next(
+            sd
+            for sd in self.mdg.subdomains(dim=1)
+            if self.is_well_grid(sd)
+            and self.well_network.wells[sd.well_num].tags["well_name"] == well_tag
+        )
+
+    def _zero_flux_top_pressure(self, sd: pp.Grid) -> float:
+        """Top-cell pressure less the fluid weight between the cell centre and the top
+        face: the face pressure for which the pressure and gravity terms of the Darcy
+        flux cancel. Evaluated at the previous time step's solution."""
+        boundary = sd.get_all_boundary_faces()
+        top = boundary[np.argmax(sd.face_centers[self.nd - 1, boundary])]
+        cell = sd.cell_faces.tocsr()[top].indices[0]
+        state = self.equation_system.get_variable_values(time_step_index=0)
+        pressure = self.equation_system.evaluate(self.pressure([sd]), state=state)
+        density = self.equation_system.evaluate(self.fluid.density([sd]), state=state)
+        gravity = self.units.convert_units(pp.GRAVITY_ACCELERATION, "m*s^-2")
+        rise = sd.face_centers[self.nd - 1, top] - sd.cell_centers[self.nd - 1, cell]
+        wellhead = pressure[cell] - density[cell] * gravity * rise
+        return float(self.units.convert_units(wellhead, "Pa", to_si=True))
+
+
 def _model_class(case: CaseSpec, solver: SolverSpec) -> type:
     """The shipped model, with the wells, Darcy flux and contact formulation asked for.
 
@@ -543,6 +619,8 @@ def _model_class(case: CaseSpec, solver: SolverSpec) -> type:
         mixins.append(_WellDepth)
     if case.cell_size_well is not None:
         mixins.append(_WellCellSize)
+    if case.well_drive_scale != CaseSpec().well_drive_scale:
+        mixins.append(_ScaledWellDrive)
     if solver.differentiable_darcy:
         mixins.append(pp.constitutive_laws.DarcysLawAd)
     if solver.darcy_flux_discretization != "mpfa":
