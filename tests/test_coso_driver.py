@@ -98,6 +98,9 @@ class _FakeFluxModel:
     def after_nonlinear_convergence(self) -> None:
         pass
 
+    def before_nonlinear_iteration(self) -> None:
+        pass
+
 
 @pytest.fixture
 def fake_fluxes(driver, monkeypatch):
@@ -228,3 +231,30 @@ def test_well_subsystem_solve_converges_and_holds_the_rest(
     assert converged
     assert entries[0]["increment"] > 1.0
     assert np.array_equal(system.get_variable_values(iterate_index=0)[others], before)
+
+
+def test_wells_are_solved_first_only_before_the_chosen_attempts_first_iteration(
+    driver, monkeypatch, tmp_path
+) -> None:
+    """The well solve must precede the first iteration of an attempt with a chosen
+    start, retries included, and no other iteration; a failure means the global
+    Newton runs from another state than intended."""
+    solves = []
+    monkeypatch.setattr(driver, "_well_subsystem", lambda model: "subsystem")
+    monkeypatch.setattr(
+        driver,
+        "_solve_well_subsystem",
+        lambda solver, model, subsystem: solves.append(model.time_manager.time)
+        or (True, []),
+    )
+    model = _FakeFluxModel([np.array([1.0])])
+    log = tmp_path / "wells_first.jsonl"
+    driver._solve_wells_first(None, model, [9.0], log)
+    for end_time in (10.0, 10.0, 11.0):
+        model.time_manager.time = end_time
+        model.before_time_step()
+        model.before_nonlinear_iteration()
+        model.before_nonlinear_iteration()
+    assert solves == [10.0, 10.0]
+    entries = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [(e["start"], e["converged"]) for e in entries] == [(9.0, True)] * 2

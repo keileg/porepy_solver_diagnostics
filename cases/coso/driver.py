@@ -145,6 +145,9 @@ class Variant:
             attempts starting at ``upwind_oracle_starts``, the wells upwind in the
             directions that run converged to (see :func:`_hold_recorded_well_upwind`).
         upwind_oracle_starts: Start times [s] of the attempts the oracle applies to.
+        wells_first_starts: Start times [s] of the main-run attempts whose first
+            Newton iteration is preceded by a solve of the wells alone, the reservoir
+            held (see :func:`_solve_wells_first`). None solves no attempt so.
         chop_well_temperature: Largest change of temperature, in K, that one Newton
             iteration of the main run may make in a well or junction cell (see
             :func:`_chop_well_temperature`). None leaves the increments as they are.
@@ -179,6 +182,7 @@ class Variant:
     record_well_upwind: bool = False
     upwind_oracle: Path | None = None
     upwind_oracle_starts: list[float] | None = None
+    wells_first_starts: list[float] | None = None
     chop_well_temperature: float | None = None
     meshing_arguments: dict[str, float] | None = None
 
@@ -445,6 +449,13 @@ def _install_hooks(variant: Variant, directory: Path, record: RunRecord) -> None
                     variant.upwind_oracle,
                     variant.upwind_oracle_starts or [],
                     directory / "oracle_upwind.jsonl",
+                )
+            if variant.wells_first_starts is not None:
+                _solve_wells_first(
+                    self.solver,
+                    model,
+                    variant.wells_first_starts,
+                    directory / "wells_first.jsonl",
                 )
             if variant.chop_well_temperature is not None:
                 _chop_well_temperature(
@@ -1298,6 +1309,50 @@ def _solve_well_subsystem(
     return False, entries
 
 
+def _solve_wells_first(
+    nonlinear_solver, model, starts: list[float], path: Path
+) -> None:
+    """Solve the wells alone before the first Newton iteration of chosen attempts.
+
+    In every attempt starting at one of ``starts``, the well subsystem is solved with
+    the reservoir held at the attempt's initial iterate
+    (:func:`_solve_well_subsystem`) just before the first full iteration assembles;
+    the attempt then goes on from where that solve stopped. Each such solve writes
+    to ``path`` the attempt's start and dt, whether it converged, and its iterations.
+
+    """
+    subsystem = _well_subsystem(model)
+    state = {"first_iteration": False}
+    before_time_step = model.before_time_step
+    before_nonlinear_iteration = model.before_nonlinear_iteration
+
+    def flagged_before_time_step() -> None:
+        state["first_iteration"] = True
+        before_time_step()
+
+    def preceded_before_nonlinear_iteration() -> None:
+        before_nonlinear_iteration()
+        if not state["first_iteration"]:
+            return
+        state["first_iteration"] = False
+        start = _attempt_start(model)
+        if not any(np.isclose(s, start, rtol=0.0, atol=1e-6) for s in starts):
+            return
+        converged, entries = _solve_well_subsystem(nonlinear_solver, model, subsystem)
+        _append_json_line(
+            path,
+            {
+                "start": start,
+                "dt": model.time_manager.dt,
+                "converged": converged,
+                "iterations": entries,
+            },
+        )
+
+    model.before_time_step = flagged_before_time_step
+    model.before_nonlinear_iteration = preceded_before_nonlinear_iteration
+
+
 def _end_wells_at_first_fracture(model, names: list[str]) -> None:
     """End the named wells exactly at their shallowest fracture crossing.
 
@@ -1878,6 +1933,12 @@ def _parse_arguments() -> tuple[Variant, Path]:
         nargs="+",
         help="Start times of the attempts the oracle applies to, in s.",
     )
+    parser.add_argument(
+        "--wells-first-starts",
+        type=float,
+        nargs="+",
+        help="Start times of the attempts to solve the wells alone first, in s.",
+    )
     parser.add_argument("--chop-well-temperature", type=float)
     parser.add_argument(
         "--meshing-arguments",
@@ -1923,6 +1984,7 @@ def _parse_arguments() -> tuple[Variant, Path]:
         if arguments.upwind_oracle is None
         else arguments.upwind_oracle.resolve(),
         upwind_oracle_starts=arguments.upwind_oracle_starts,
+        wells_first_starts=arguments.wells_first_starts,
         chop_well_temperature=arguments.chop_well_temperature,
         meshing_arguments=None
         if arguments.meshing_arguments is None
