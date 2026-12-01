@@ -140,6 +140,9 @@ class Variant:
         chop_well_temperature: Largest change of temperature, in K, that one Newton
             iteration of the main run may make in a well or junction cell (see
             :func:`_chop_well_temperature`). None leaves the increments as they are.
+        meshing_arguments: Meshing arguments [m] replacing the script's of the same
+            name (e.g. ``{"cell_size_boundary": 1000.0}``); the others are kept. None
+            meshes as the script does.
 
     """
 
@@ -166,6 +169,7 @@ class Variant:
     restart_from: Path | None = None
     freeze_well_upwind_after: int | None = None
     chop_well_temperature: float | None = None
+    meshing_arguments: dict[str, float] | None = None
 
 
 @dataclass
@@ -321,6 +325,8 @@ def _install_hooks(variant: Variant, directory: Path, record: RunRecord) -> None
     initialization_phase: list[_Phase] = []
 
     def instrumented_pipeline(model, *args, nonlinear_solver=None, **kwargs):
+        if variant.meshing_arguments:
+            _override_meshing_arguments(model, variant.meshing_arguments)
         if variant.wells_to_first_fracture:
             _end_wells_at_first_fracture(model, variant.wells_to_first_fracture)
         if variant.cap:
@@ -448,6 +454,19 @@ def _install_hooks(variant: Variant, directory: Path, record: RunRecord) -> None
 
     initialization_module.initialization_pipeline = instrumented_pipeline
     pp.ModelRunner = InstrumentedModelRunner  # type: ignore[misc]
+
+
+def _override_meshing_arguments(model, overrides: dict[str, float]) -> None:
+    """Replace some of the script's meshing arguments, before the model is meshed.
+
+    The script's own dictionary is not changed, so a mistake in the overrides cannot
+    leak into anything else that holds it.
+
+    """
+    model.params["meshing_arguments"] = {
+        **model.params["meshing_arguments"],
+        **overrides,
+    }
 
 
 def _class_method(model, name: str):
@@ -1600,6 +1619,11 @@ def _parse_arguments() -> tuple[Variant, Path]:
     parser.add_argument("--restart-from", type=Path)
     parser.add_argument("--freeze-well-upwind-after", type=int)
     parser.add_argument("--chop-well-temperature", type=float)
+    parser.add_argument(
+        "--meshing-arguments",
+        type=json.loads,
+        help="JSON object of meshing arguments, in m.",
+    )
     arguments = parser.parse_args()
     variant = Variant(
         script=arguments.script,
@@ -1635,6 +1659,11 @@ def _parse_arguments() -> tuple[Variant, Path]:
         else arguments.restart_from.resolve(),
         freeze_well_upwind_after=arguments.freeze_well_upwind_after,
         chop_well_temperature=arguments.chop_well_temperature,
+        meshing_arguments=None
+        if arguments.meshing_arguments is None
+        else {
+            name: float(value) for name, value in arguments.meshing_arguments.items()
+        },
     )
     return variant, arguments.directory.resolve()
 
