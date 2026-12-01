@@ -45,6 +45,7 @@ from typing import Any, Iterator
 
 import numpy as np
 import porepy as pp
+import scipy.sparse.linalg as spla
 import porepy.applications.initialization.initialization as initialization_module
 from porepy.applications.initialization.model_state_storage import ModelStateStorage
 from porepy.numerics.solvers.well_telemetry import find_well_topology
@@ -1185,6 +1186,116 @@ def _hold_recorded_well_upwind(
         )
 
     model.update_flux_values = held_update_flux_values
+
+
+WELL_SUBSYSTEM_MAX_ITERATIONS = 30
+"""Newton iterations a well subsystem solve may take."""
+WELL_SUBSYSTEM_INCREMENT_TOLERANCE = 1e-8
+"""Largest increment entry, in model units, at which a well subsystem solve has
+converged; the main run's increment tolerance."""
+WELL_SUBSYSTEM_RESIDUAL_REDUCTION = 1e-8
+"""Reduction of the largest residual entry at which a well subsystem solve has
+converged. Needed besides the increment: at near-zero flow, upwind directions can
+flip back and forth and keep the increments from vanishing."""
+
+
+@dataclass
+class _WellSubsystem:
+    """The rows and columns of the wells, their junctions and the interfaces of both."""
+
+    equations: dict[str, list]
+    """Each equation, restricted to the subsystem's grids it is defined on."""
+    variables: list[pp.ad.Variable]
+    columns: np.ndarray
+    """The unknowns' dofs, in the global order; the Jacobian's columns."""
+
+    def linear_system(self, model) -> tuple[Any, np.ndarray]:
+        """The subsystem's Jacobian and right-hand side at the current iterate.
+
+        The rows are assembled for all unknowns and the columns picked from them:
+        PorePy cannot evaluate a variable restricted to some of its grids.
+
+        """
+        rows = model.equation_system.assemble(equations=self.equations)
+        return rows.matrix[:, self.columns], rows.rhs
+
+
+def _well_subsystem(model) -> _WellSubsystem:
+    """The well subsystem of a model: everything on its well-topology grids."""
+    topology = find_well_topology(model)
+    if topology is None:
+        raise ValueError("The model has no wells.")
+    grids = [*topology.wells, *topology.junctions, *topology.interfaces]
+    system = model.equation_system
+    equations = {}
+    for name, equation in system.equations.items():
+        domains = [domain for domain in equation.domains if domain in grids]
+        if domains:
+            equations[name] = domains
+    variables = system.get_variables(grids=grids)
+    return _WellSubsystem(equations, variables, np.sort(system.dofs_of(variables)))
+
+
+def _solve_well_subsystem(
+    nonlinear_solver, model, subsystem: _WellSubsystem
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Solve the well subsystem by Newton's method, every other unknown held.
+
+    The subsystem's Jacobian is solved directly; it has a few hundred unknowns at
+    most. Each increment is capped as the main iterations are and applied through
+    the model's ``after_nonlinear_iteration``, so derived quantities and upwind
+    directions follow as in a full iteration. The solve has converged at an iterate
+    whose largest residual entry is at most :data:`WELL_SUBSYSTEM_RESIDUAL_REDUCTION`
+    times the initial one, or which the last increment changed by at most
+    :data:`WELL_SUBSYSTEM_INCREMENT_TOLERANCE`. It stops there, after
+    :data:`WELL_SUBSYSTEM_MAX_ITERATIONS`, or at a non-finite increment, leaving the
+    model at its last iterate.
+
+    Returns:
+        Whether the solve converged, and one entry per iteration: the largest
+        residual entry at the iterate it started from, the largest increment entry,
+        the number of capped entries and of well upwind directions it reversed.
+
+    """
+    system = model.equation_system
+    active_variables = nonlinear_solver.get_active_variables(model)
+    # Increments follow the global dof order, restricted to the active dofs; so do
+    # the subsystem's columns.
+    active_dofs = np.sort(system.dofs_of(active_variables))
+    positions = np.searchsorted(active_dofs, subsystem.columns)
+    fluxes = _WellUpwindFluxes(model)
+    entries: list[dict[str, Any]] = []
+    initial_residual: float | None = None
+    for iteration in range(WELL_SUBSYSTEM_MAX_ITERATIONS + 1):
+        matrix, rhs = subsystem.linear_system(model)
+        residual = float(np.max(np.abs(rhs), initial=0.0))
+        if initial_residual is None:
+            initial_residual = residual
+        if residual <= WELL_SUBSYSTEM_RESIDUAL_REDUCTION * initial_residual or (
+            entries and entries[-1]["increment"] <= WELL_SUBSYSTEM_INCREMENT_TOLERANCE
+        ):
+            return True, entries
+        if iteration == WELL_SUBSYSTEM_MAX_ITERATIONS:
+            break
+        solution = spla.spsolve(matrix.tocsc(), rhs)
+        if not np.all(np.isfinite(solution)):
+            break
+        increment = np.zeros(active_dofs.size)
+        increment[positions] = solution
+        capped = nonlinear_solver.cap_increment_to_bounds(model, increment)
+        directions = fluxes.current()
+        model.after_nonlinear_iteration(
+            nonlinear_increment=capped, updated_variables=active_variables
+        )
+        entries.append(
+            {
+                "residual": residual,
+                "increment": float(np.max(np.abs(capped), initial=0.0)),
+                "capped": int(np.count_nonzero(capped != increment)),
+                "reversed": fluxes.contradicted(fluxes.current(), directions),
+            }
+        )
+    return False, entries
 
 
 def _end_wells_at_first_fracture(model, names: list[str]) -> None:

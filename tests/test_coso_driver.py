@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from porepy.numerics.solvers.newton_solver import NewtonSolver
 
 from solver_experiments.case import CaseSpec, SolverSpec, build_model
 
@@ -172,3 +173,58 @@ def test_recorded_upwind_is_held_in_the_attempts_it_is_asked_for(
     assert np.array_equal(model.stored[0], [1.0, -1.0])
     entries = [json.loads(line) for line in log.read_text().splitlines()]
     assert [(e["iteration"], e["contradicted"]) for e in entries] == [(0, 1), (1, 2)]
+
+
+@pytest.fixture
+def fresh_well_model(tmp_path, monkeypatch):
+    """A prepared model with wells, for a test that changes its state."""
+    monkeypatch.chdir(tmp_path)
+    model = build_model(CaseSpec(), SolverSpec(), folder_name="viz")
+    model.prepare_simulation()
+    return model
+
+
+def test_well_subsystem_is_a_square_block_on_the_well_grids(
+    driver, fresh_well_model
+) -> None:
+    """The subsystem must pair as many equations as unknowns, all on the wells,
+    their junctions and their interfaces; a failure means a subsystem solve would
+    be ill-posed or update unknowns outside the wells."""
+    mdg = fresh_well_model.mdg
+    subsystem = driver._well_subsystem(fresh_well_model)
+    matrix, rhs = subsystem.linear_system(fresh_well_model)
+    assert matrix.shape == (subsystem.columns.size, subsystem.columns.size)
+    assert rhs.size == subsystem.columns.size
+    reservoir = [sd for sd in mdg.subdomains() if sd.dim >= 2]
+    reservoir_interfaces = [
+        intf
+        for intf in mdg.interfaces()
+        if all(sd in reservoir for sd in mdg.interface_to_subdomain_pair(intf))
+    ]
+    assert not any(
+        variable.domain in reservoir + reservoir_interfaces
+        for variable in subsystem.variables
+    )
+
+
+def test_well_subsystem_solve_converges_and_holds_the_rest(
+    driver, fresh_well_model
+) -> None:
+    """From well temperatures moved off a solution, the subsystem solve must converge
+    and leave every other unknown as it was. A failure points at the mapping of the
+    subsystem increment into the global one."""
+    model = fresh_well_model
+    system = model.equation_system
+    subsystem = driver._well_subsystem(model)
+    well_temperatures = [
+        v for v in subsystem.variables if v.name == "temperature" and v.domain.dim == 1
+    ]
+    shifted = system.get_variable_values(well_temperatures, iterate_index=0) + 10.0
+    system.set_variable_values(shifted, well_temperatures, iterate_index=0)
+    model.update_derived_quantities()
+    others = np.setdiff1d(np.arange(system.num_dofs()), subsystem.columns)
+    before = system.get_variable_values(iterate_index=0)[others]
+    converged, entries = driver._solve_well_subsystem(NewtonSolver(), model, subsystem)
+    assert converged
+    assert entries[0]["increment"] > 1.0
+    assert np.array_equal(system.get_variable_values(iterate_index=0)[others], before)
