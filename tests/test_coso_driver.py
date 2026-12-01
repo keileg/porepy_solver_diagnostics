@@ -88,7 +88,7 @@ class _FakeFluxModel:
     def update_flux_values(self) -> None:
         self.stored = [f.copy() for f in self.physical]
 
-    def before_nonlinear_loop(self) -> None:
+    def before_time_step(self) -> None:
         self.update_flux_values()
 
     def after_nonlinear_iteration(self, *args, **kwargs) -> None:
@@ -122,13 +122,14 @@ def test_freeze_holds_the_fluxes_after_the_given_iteration(
     model = _FakeFluxModel([np.array([1.0, 1.0])])
     log = tmp_path / "frozen.jsonl"
     driver._freeze_well_upwind(model, after=1, path=log)
-    model.before_nonlinear_loop()
+    model.before_time_step()
     model.physical = [np.array([1.0, -1.0])]
     model.after_nonlinear_iteration()
     model.physical = [np.array([-1.0, -1.0])]
     model.after_nonlinear_iteration()
     assert np.array_equal(model.stored[0], [1.0, -1.0])
-    model.before_nonlinear_loop()
+    # The next attempt starts from its own state, not the previous attempt's held one.
+    model.before_time_step()
     assert np.array_equal(model.stored[0], [-1.0, -1.0])
     model.physical = [np.array([2.0, 2.0])]
     model.after_nonlinear_iteration()

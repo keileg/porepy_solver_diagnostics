@@ -1012,25 +1012,26 @@ class _WellUpwindFluxes:
 def _count_newton_iterations(model, state: dict[str, int]) -> None:
     """Keep count of the attempts and of the Newton iterations of each.
 
-    ``state["attempt"]`` goes up by one at the start of each attempt's nonlinear loop.
+    ``state["attempt"]`` goes up by one as each attempt starts, in ``before_time_step``,
+    which also stores the fluxes the attempt's first assembly upwinds with.
     ``state["iteration"]`` is 0 from there until the first iteration has updated the
     model, and k while the model updates after iteration k.
 
     """
     state.update(attempt=0, iteration=0)
-    before_nonlinear_loop = model.before_nonlinear_loop
+    before_time_step = model.before_time_step
     after_nonlinear_iteration = model.after_nonlinear_iteration
 
-    def counted_before_nonlinear_loop() -> None:
+    def counted_before_time_step() -> None:
         state["attempt"] += 1
         state["iteration"] = 0
-        before_nonlinear_loop()
+        before_time_step()
 
     def counted_after_nonlinear_iteration(*args, **kwargs) -> None:
         state["iteration"] += 1
         after_nonlinear_iteration(*args, **kwargs)
 
-    model.before_nonlinear_loop = counted_before_nonlinear_loop
+    model.before_time_step = counted_before_time_step
     model.after_nonlinear_iteration = counted_after_nonlinear_iteration
 
 
@@ -1042,6 +1043,7 @@ def _append_json_line(path: Path, entry: dict[str, Any]) -> None:
 def _freeze_well_upwind(model, after: int, path: Path) -> None:
     """Stop updating the upwind directions in the wells after a Newton iteration.
 
+    Each attempt starts from the directions of its own initial state.
     From iteration ``after`` of an attempt on, the stored fluxes of the wells and of
     their interfaces (:class:`_WellUpwindFluxes`) are held at their values after that
     iteration, so all later iterations of the attempt upwind in the same directions.
