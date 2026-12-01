@@ -94,6 +94,9 @@ class _FakeFluxModel:
     def after_nonlinear_iteration(self, *args, **kwargs) -> None:
         self.update_flux_values()
 
+    def after_nonlinear_convergence(self) -> None:
+        pass
+
 
 @pytest.fixture
 def fake_fluxes(driver, monkeypatch):
@@ -136,3 +139,36 @@ def test_freeze_holds_the_fluxes_after_the_given_iteration(
     assert np.array_equal(model.stored[0], [2.0, 2.0])
     entries = [json.loads(line) for line in log.read_text().splitlines()]
     assert [(e["iteration"], e["contradicted"]) for e in entries] == [(2, 1)]
+
+
+def test_recorded_upwind_is_held_in_the_attempts_it_is_asked_for(
+    driver, fake_fluxes, tmp_path
+) -> None:
+    """A converged attempt's fluxes must be recorded under its start time, and an
+    oracle run must upwind in them from the first assembly of an attempt with that
+    start, and only there. A failure means the oracle tests other directions than
+    those of the recorded solution."""
+    recording = _FakeFluxModel([np.array([-1.0, 1.0])])
+    record = tmp_path / "well_upwind.jsonl"
+    driver._record_well_upwind(recording, record)
+    recording.after_nonlinear_convergence()
+    assert json.loads(record.read_text()) == {
+        "start": 9.0,
+        "dt": 1.0,
+        "fluxes": [[-1.0, 1.0]],
+    }
+    model = _FakeFluxModel([np.array([1.0, 1.0])])
+    log = tmp_path / "oracle.jsonl"
+    with pytest.raises(ValueError):
+        driver._hold_recorded_well_upwind(model, record, [5.0], log)
+    driver._hold_recorded_well_upwind(model, record, [9.0], log)
+    model.before_time_step()
+    assert np.array_equal(model.stored[0], [-1.0, 1.0])
+    model.physical = [np.array([1.0, -1.0])]
+    model.after_nonlinear_iteration()
+    assert np.array_equal(model.stored[0], [-1.0, 1.0])
+    model.time_manager.time = 12.0
+    model.before_time_step()
+    assert np.array_equal(model.stored[0], [1.0, -1.0])
+    entries = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [(e["iteration"], e["contradicted"]) for e in entries] == [(0, 1), (1, 2)]

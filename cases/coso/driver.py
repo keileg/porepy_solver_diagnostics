@@ -137,6 +137,13 @@ class Variant:
         freeze_well_upwind_after: Newton iteration of each main-run attempt after
             which the upwind directions in the wells and their interfaces stop being
             updated (see :func:`_freeze_well_upwind`). None updates them as usual.
+        record_well_upwind: Write the wells' upwind fluxes after every converged
+            main-run attempt to ``well_upwind.jsonl`` (see
+            :func:`_record_well_upwind`), for a later run's ``upwind_oracle``.
+        upwind_oracle: A ``well_upwind.jsonl`` written by an earlier run; in the
+            attempts starting at ``upwind_oracle_starts``, the wells upwind in the
+            directions that run converged to (see :func:`_hold_recorded_well_upwind`).
+        upwind_oracle_starts: Start times [s] of the attempts the oracle applies to.
         chop_well_temperature: Largest change of temperature, in K, that one Newton
             iteration of the main run may make in a well or junction cell (see
             :func:`_chop_well_temperature`). None leaves the increments as they are.
@@ -168,6 +175,9 @@ class Variant:
     save_state_at: list[float] | None = None
     restart_from: Path | None = None
     freeze_well_upwind_after: int | None = None
+    record_well_upwind: bool = False
+    upwind_oracle: Path | None = None
+    upwind_oracle_starts: list[float] | None = None
     chop_well_temperature: float | None = None
     meshing_arguments: dict[str, float] | None = None
 
@@ -425,6 +435,15 @@ def _install_hooks(variant: Variant, directory: Path, record: RunRecord) -> None
                     model,
                     variant.freeze_well_upwind_after,
                     directory / "frozen_upwind.jsonl",
+                )
+            if variant.record_well_upwind:
+                _record_well_upwind(model, directory / "well_upwind.jsonl")
+            if variant.upwind_oracle is not None:
+                _hold_recorded_well_upwind(
+                    model,
+                    variant.upwind_oracle,
+                    variant.upwind_oracle_starts or [],
+                    directory / "oracle_upwind.jsonl",
                 )
             if variant.chop_well_temperature is not None:
                 _chop_well_temperature(
@@ -1083,6 +1102,91 @@ def _freeze_well_upwind(model, after: int, path: Path) -> None:
     model.update_flux_values = held_update_flux_values
 
 
+def _attempt_start(model) -> float:
+    """Start time [s] of the attempt in progress; the clock is already at its end."""
+    return model.time_manager.time - model.time_manager.dt
+
+
+def _record_well_upwind(model, path: Path) -> None:
+    """After every converged attempt, write the wells' upwind fluxes to ``path``.
+
+    One line per attempt: its start time and dt, and the stored fluxes of the wells
+    and their interfaces (:class:`_WellUpwindFluxes`) of the converged state.
+
+    """
+    fluxes = _WellUpwindFluxes(model)
+    after_nonlinear_convergence = model.after_nonlinear_convergence
+
+    def recorded_after_nonlinear_convergence() -> None:
+        after_nonlinear_convergence()
+        _append_json_line(
+            path,
+            {
+                "start": _attempt_start(model),
+                "dt": model.time_manager.dt,
+                "fluxes": [f.tolist() for f in fluxes.current()],
+            },
+        )
+
+    model.after_nonlinear_convergence = recorded_after_nonlinear_convergence
+
+
+def _hold_recorded_well_upwind(
+    model, record: Path, starts: list[float], path: Path
+) -> None:
+    """Upwind the wells in the directions of a recorded converged solution.
+
+    In every attempt starting at one of ``starts``, from its first assembly on, the
+    stored fluxes of the wells and their interfaces are those an earlier run recorded
+    (:func:`_record_well_upwind`) for the first attempt it accepted from the same start
+    time. Where that run's attempt at that start failed, this is its accepted retry.
+    Each flux update in such an attempt writes to ``path`` how many of the held
+    directions the current fluxes contradict.
+
+    """
+    entries = [json.loads(line) for line in record.read_text().splitlines()]
+
+    def recorded_at(start: float) -> list[np.ndarray]:
+        for entry in entries:
+            if np.isclose(entry["start"], start, rtol=0.0, atol=1e-6):
+                return [np.asarray(f) for f in entry["fluxes"]]
+        raise ValueError(f"{record} has no converged attempt starting at {start} s.")
+
+    held_from = {start: recorded_at(start) for start in starts}
+    fluxes = _WellUpwindFluxes(model)
+    state: dict[str, int] = {}
+    _count_newton_iterations(model, state)
+    update_flux_values = model.update_flux_values
+
+    def held_update_flux_values() -> None:
+        update_flux_values()
+        start = _attempt_start(model)
+        held = next(
+            (
+                fluxes_of_start
+                for held_start, fluxes_of_start in held_from.items()
+                if np.isclose(held_start, start, rtol=0.0, atol=1e-6)
+            ),
+            None,
+        )
+        if held is None:
+            return
+        current = fluxes.current()
+        fluxes.hold(held)
+        _append_json_line(
+            path,
+            {
+                "start": start,
+                "dt": model.time_manager.dt,
+                "iteration": state["iteration"],
+                "contradicted": fluxes.contradicted(current, held),
+                "held": sum(f.size for f in held),
+            },
+        )
+
+    model.update_flux_values = held_update_flux_values
+
+
 def _end_wells_at_first_fracture(model, names: list[str]) -> None:
     """End the named wells exactly at their shallowest fracture crossing.
 
@@ -1655,6 +1759,14 @@ def _parse_arguments() -> tuple[Variant, Path]:
     parser.add_argument("--save-state-at-days", type=float, nargs="+")
     parser.add_argument("--restart-from", type=Path)
     parser.add_argument("--freeze-well-upwind-after", type=int)
+    parser.add_argument("--record-well-upwind", action="store_true")
+    parser.add_argument("--upwind-oracle", type=Path)
+    parser.add_argument(
+        "--upwind-oracle-starts",
+        type=float,
+        nargs="+",
+        help="Start times of the attempts the oracle applies to, in s.",
+    )
     parser.add_argument("--chop-well-temperature", type=float)
     parser.add_argument(
         "--meshing-arguments",
@@ -1695,6 +1807,11 @@ def _parse_arguments() -> tuple[Variant, Path]:
         if arguments.restart_from is None
         else arguments.restart_from.resolve(),
         freeze_well_upwind_after=arguments.freeze_well_upwind_after,
+        record_well_upwind=arguments.record_well_upwind,
+        upwind_oracle=None
+        if arguments.upwind_oracle is None
+        else arguments.upwind_oracle.resolve(),
+        upwind_oracle_starts=arguments.upwind_oracle_starts,
         chop_well_temperature=arguments.chop_well_temperature,
         meshing_arguments=None
         if arguments.meshing_arguments is None
