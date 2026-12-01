@@ -7,10 +7,15 @@ failure here most likely means a variant differs from the script in more than it
 
 from __future__ import annotations
 
+import contextlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+
+from solver_experiments.case import CaseSpec, SolverSpec, build_model
 
 COSO_CASE = Path(__file__).parents[1] / "cases" / "coso"
 
@@ -32,3 +37,101 @@ def test_meshing_overrides_replace_only_the_named_arguments(driver) -> None:
         "cell_size_fracture": 76.0,
     }
     assert script_arguments["cell_size_boundary"] == 318.0
+
+
+@pytest.fixture(scope="module")
+def well_model(tmp_path_factory):
+    """A prepared model with wells: the geothermal example as the harness builds it."""
+    directory = tmp_path_factory.mktemp("well_model")
+    # gmsh writes the well mesh to the working directory.
+    with contextlib.chdir(directory):
+        model = build_model(CaseSpec(), SolverSpec(), folder_name="viz")
+        model.prepare_simulation()
+    return model
+
+
+def _sign_pattern(arrays: list[np.ndarray]) -> list[np.ndarray]:
+    """Nonzero values of alternating sign, shaped as the given arrays."""
+    return [np.where(np.arange(a.size) % 2 == 0, 1.0, -1.0) for a in arrays]
+
+
+def test_held_well_fluxes_replace_the_stored_ones(driver, well_model) -> None:
+    """Holding must replace what every upwind discretisation of the wells reads; a
+    failure means a held direction would not reach the discretisation."""
+    fluxes = driver._WellUpwindFluxes(well_model)
+    stored = fluxes.current()
+    pattern = _sign_pattern(stored)
+    fluxes.hold(pattern)
+    try:
+        assert all(np.array_equal(a, b) for a, b in zip(fluxes.current(), pattern))
+        for key in well_model.darcy_flux_storage_keywords():
+            for grid_data, held in zip(fluxes._data, pattern):
+                assert np.array_equal(
+                    grid_data[driver.pp.PARAMETERS][key]["darcy_flux"], held
+                )
+        reversed_pattern = [-f for f in pattern]
+        assert fluxes.contradicted(pattern, reversed_pattern) == sum(
+            f.size for f in pattern
+        )
+    finally:
+        fluxes.hold(stored)
+
+
+class _FakeFluxModel:
+    """Stands in for a model: storing the fluxes copies the 'physical' ones."""
+
+    def __init__(self, physical: list[np.ndarray]) -> None:
+        self.physical = physical
+        self.stored = [f.copy() for f in physical]
+        self.time_manager = SimpleNamespace(time=10.0, dt=1.0)
+
+    def update_flux_values(self) -> None:
+        self.stored = [f.copy() for f in self.physical]
+
+    def before_nonlinear_loop(self) -> None:
+        self.update_flux_values()
+
+    def after_nonlinear_iteration(self, *args, **kwargs) -> None:
+        self.update_flux_values()
+
+
+@pytest.fixture
+def fake_fluxes(driver, monkeypatch):
+    """Make the hooks handle the stored fluxes of a :class:`_FakeFluxModel`."""
+    contradicted = driver._WellUpwindFluxes.contradicted
+
+    class FakeFluxes:
+        def __init__(self, model) -> None:
+            self.model = model
+
+        def current(self):
+            return [f.copy() for f in self.model.stored]
+
+        def hold(self, fluxes):
+            self.model.stored = [f.copy() for f in fluxes]
+
+    FakeFluxes.contradicted = staticmethod(contradicted)
+    monkeypatch.setattr(driver, "_WellUpwindFluxes", FakeFluxes)
+
+
+def test_freeze_holds_the_fluxes_after_the_given_iteration(
+    driver, fake_fluxes, tmp_path
+) -> None:
+    """Each attempt must upwind as usual up to the given iteration and in that
+    iteration's directions after it, whatever the iterates do."""
+    model = _FakeFluxModel([np.array([1.0, 1.0])])
+    log = tmp_path / "frozen.jsonl"
+    driver._freeze_well_upwind(model, after=1, path=log)
+    model.before_nonlinear_loop()
+    model.physical = [np.array([1.0, -1.0])]
+    model.after_nonlinear_iteration()
+    model.physical = [np.array([-1.0, -1.0])]
+    model.after_nonlinear_iteration()
+    assert np.array_equal(model.stored[0], [1.0, -1.0])
+    model.before_nonlinear_loop()
+    assert np.array_equal(model.stored[0], [-1.0, -1.0])
+    model.physical = [np.array([2.0, 2.0])]
+    model.after_nonlinear_iteration()
+    assert np.array_equal(model.stored[0], [2.0, 2.0])
+    entries = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [(e["iteration"], e["contradicted"]) for e in entries] == [(2, 1)]

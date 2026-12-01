@@ -967,83 +967,118 @@ def _chop_well_temperature(nonlinear_solver, model, limit: float, path: Path) ->
     nonlinear_solver.cap_increment_to_bounds = chopped_then_capped
 
 
-def _freeze_well_upwind(model, after: int, path: Path) -> None:
-    """Stop updating the upwind directions in the wells after a Newton iteration.
+class _WellUpwindFluxes:
+    """The stored fluxes the upwind discretisations of the wells take their signs from.
 
-    The model stores the Darcy fluxes its upwind discretisations take the sign of
-    (``update_flux_values``) at the start of each time-step attempt and after every
-    iteration. From iteration ``after`` of an attempt on, the stored fluxes of the well
-    grids and of the interfaces of the wells and their junctions are held at their
-    values after that iteration, so all later iterations of the attempt upwind in the
-    same directions. Every other grid upwinds as usual. Each held update writes to
-    ``path`` how many of the held directions the current fluxes contradict; a
-    converged attempt that contradicts none is a solution with consistent directions.
+    The model stores them (``update_flux_values``) at the start of each time-step
+    attempt and after every Newton iteration, in the data of every grid, once per
+    storage keyword. Those of the well grids and of the interfaces of the wells and
+    their junctions are handled here, one array per grid, in a fixed order.
 
     """
-    topology = find_well_topology(model)
-    if topology is None:
-        raise ValueError("The model has no wells whose upwinding could be frozen.")
-    data = [model.mdg.subdomain_data(sd) for sd in topology.wells] + [
-        model.mdg.interface_data(intf) for intf in topology.interfaces
-    ]
-    keys = model.darcy_flux_storage_keywords()
-    state: dict[str, Any] = {"iteration": 0, "held": None}
-    update_flux_values = model.update_flux_values
+
+    def __init__(self, model) -> None:
+        topology = find_well_topology(model)
+        if topology is None:
+            raise ValueError("The model has no wells whose upwinding could be held.")
+        self._data = [model.mdg.subdomain_data(sd) for sd in topology.wells] + [
+            model.mdg.interface_data(intf) for intf in topology.interfaces
+        ]
+        self._keys = model.darcy_flux_storage_keywords()
+
+    def current(self) -> list[np.ndarray]:
+        """A copy of the stored fluxes, one array per grid."""
+        # Every keyword stores the same fluxes, so the first one stands for all.
+        return [
+            grid_data[pp.PARAMETERS][self._keys[0]]["darcy_flux"].copy()
+            for grid_data in self._data
+        ]
+
+    def hold(self, fluxes: list[np.ndarray]) -> None:
+        """Replace the stored fluxes, under every keyword, by the given ones."""
+        for grid_data, grid_fluxes in zip(self._data, fluxes, strict=True):
+            for key in self._keys:
+                grid_data[pp.PARAMETERS][key]["darcy_flux"] = grid_fluxes.copy()
+
+    @staticmethod
+    def contradicted(current: list[np.ndarray], held: list[np.ndarray]) -> int:
+        """How many of the held fluxes have another sign than the current ones."""
+        return sum(
+            int(np.count_nonzero(np.sign(c) != np.sign(h)))
+            for c, h in zip(current, held, strict=True)
+        )
+
+
+def _count_newton_iterations(model, state: dict[str, int]) -> None:
+    """Keep count of the attempts and of the Newton iterations of each.
+
+    ``state["attempt"]`` goes up by one at the start of each attempt's nonlinear loop.
+    ``state["iteration"]`` is 0 from there until the first iteration has updated the
+    model, and k while the model updates after iteration k.
+
+    """
+    state.update(attempt=0, iteration=0)
     before_nonlinear_loop = model.before_nonlinear_loop
     after_nonlinear_iteration = model.after_nonlinear_iteration
 
-    def stored() -> dict[tuple[int, str], np.ndarray]:
-        return {
-            (index, key): grid_data[pp.PARAMETERS][key]["darcy_flux"].copy()
-            for index, grid_data in enumerate(data)
-            for key in keys
-        }
-
-    def contradicted(current: dict, held: dict) -> int:
-        # Every key stores the same fluxes, so the first one is counted.
-        return sum(
-            int(np.count_nonzero(np.sign(current[(i, keys[0])]) != np.sign(fluxes)))
-            for (i, key), fluxes in held.items()
-            if key == keys[0]
-        )
-
-    def write(entry: dict[str, Any]) -> None:
-        with path.open("a") as file:
-            file.write(json.dumps(entry) + "\n")
-
-    def held_update_flux_values() -> None:
-        update_flux_values()
-        if state["iteration"] < after:
-            return
-        current = stored()
-        if state["held"] is None:
-            state["held"] = current
-            return
-        for (index, key), fluxes in state["held"].items():
-            data[index][pp.PARAMETERS][key]["darcy_flux"] = fluxes.copy()
-        write(
-            {
-                "time": model.time_manager.time,
-                "dt": model.time_manager.dt,
-                "iteration": state["iteration"],
-                "contradicted": contradicted(current, state["held"]),
-                "held": sum(
-                    f.size for (_, k), f in state["held"].items() if k == keys[0]
-                ),
-            }
-        )
-
     def counted_before_nonlinear_loop() -> None:
-        state["iteration"], state["held"] = 0, None
+        state["attempt"] += 1
+        state["iteration"] = 0
         before_nonlinear_loop()
 
     def counted_after_nonlinear_iteration(*args, **kwargs) -> None:
         state["iteration"] += 1
         after_nonlinear_iteration(*args, **kwargs)
 
-    model.update_flux_values = held_update_flux_values
     model.before_nonlinear_loop = counted_before_nonlinear_loop
     model.after_nonlinear_iteration = counted_after_nonlinear_iteration
+
+
+def _append_json_line(path: Path, entry: dict[str, Any]) -> None:
+    with path.open("a") as file:
+        file.write(json.dumps(entry) + "\n")
+
+
+def _freeze_well_upwind(model, after: int, path: Path) -> None:
+    """Stop updating the upwind directions in the wells after a Newton iteration.
+
+    From iteration ``after`` of an attempt on, the stored fluxes of the wells and of
+    their interfaces (:class:`_WellUpwindFluxes`) are held at their values after that
+    iteration, so all later iterations of the attempt upwind in the same directions.
+    Every other grid upwinds as usual. Each held update writes to ``path`` how many of
+    the held directions the current fluxes contradict; a converged attempt that
+    contradicts none is a solution with consistent directions.
+
+    """
+    fluxes = _WellUpwindFluxes(model)
+    state: dict[str, int] = {}
+    _count_newton_iterations(model, state)
+    held_in: dict[int, list[np.ndarray]] = {}
+    update_flux_values = model.update_flux_values
+
+    def held_update_flux_values() -> None:
+        update_flux_values()
+        if state["iteration"] < after:
+            return
+        current = fluxes.current()
+        if state["attempt"] not in held_in:
+            held_in.clear()
+            held_in[state["attempt"]] = current
+            return
+        held = held_in[state["attempt"]]
+        fluxes.hold(held)
+        _append_json_line(
+            path,
+            {
+                "time": model.time_manager.time,
+                "dt": model.time_manager.dt,
+                "iteration": state["iteration"],
+                "contradicted": fluxes.contradicted(current, held),
+                "held": sum(f.size for f in held),
+            },
+        )
+
+    model.update_flux_values = held_update_flux_values
 
 
 def _end_wells_at_first_fracture(model, names: list[str]) -> None:
