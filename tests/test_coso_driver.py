@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import porepy as pp
 import pytest
 from porepy.numerics.solvers.newton_solver import NewtonSolver
 
@@ -258,3 +259,122 @@ def test_wells_are_solved_first_only_before_the_chosen_attempts_first_iteration(
     assert solves == [10.0, 10.0]
     entries = [json.loads(line) for line in log.read_text().splitlines()]
     assert [(e["start"], e["converged"]) for e in entries] == [(9.0, True)] * 2
+
+
+def test_growth_rate_estimate_inverts_implicit_euler(driver) -> None:
+    """Fluxes stepped by implicit Euler at known rates must give those rates back, and
+    the cap must put the fastest growing flux at the given λ dt; a failure means the
+    cap acts on another rate than the dynamics'."""
+    dt = 20.0
+    rates = {"grows": 0.02, "decays": -0.01}
+    previous = {"grows": 3.0, "decays": -2.0}
+    current = {name: q / (1.0 - rates[name] * dt) for name, q in previous.items()}
+    estimated = driver._implied_growth_rates(previous, current, dt)
+    assert estimated == pytest.approx(rates)
+    assert driver._growth_rate_cap(estimated, 0.5) == pytest.approx(0.5 / 0.02)
+    assert driver._growth_rate_cap({"decays": -0.01}, 0.5) == np.inf
+
+
+@pytest.mark.parametrize(
+    "previous, current",
+    [(None, {"w": 1.0}), ({"w": 0.0}, {"w": 1.0}), ({"w": -1.0}, {"w": 2.0})],
+    ids=["first step", "from zero", "reversal"],
+)
+def test_no_growth_rate_without_a_flux_of_one_sign(driver, previous, current) -> None:
+    """A first step, a flux starting from zero and a reversal imply no rate, so they
+    must not cap dt."""
+    rates = driver._implied_growth_rates(previous, current, 10.0)
+    assert rates == {}
+    assert driver._growth_rate_cap(rates, 0.5) == np.inf
+
+
+def _newton_status(converged: bool, iterations: int):
+    status = (
+        pp.solvers.NewtonSolverConverged if converged else pp.solvers.NewtonSolverFailed
+    )
+    return status(
+        convergence_statuses=pp.solvers.ConvergenceStatusCollection(),
+        divergence_statuses=pp.solvers.ConvergenceStatusCollection(),
+        linear_solver_statuses=[pp.solvers.LinearSolverStatusSuccess(solve_time=0.0)]
+        * iterations,
+    )
+
+
+def test_growth_cap_bounds_the_schedulers_next_dt(
+    driver, monkeypatch, tmp_path
+) -> None:
+    """Installed in a time stepper, the cap must bound the dt PorePy's scheduler picks
+    after an accepted step, below what the iteration count asks for, and leave a retry
+    to the iteration-count control; a failure means the cap never reaches the steps it
+    is meant for, or that a failed attempt corrupts its estimate."""
+    pp = driver.pp
+    fluxes = iter([{"w": 1.0}, {"w": 2.0}, {"w": 3.0}])
+    monkeypatch.setattr(driver, "_wellhead_fluxes", lambda model, names: next(fluxes))
+    intervals = [
+        pp.time_stepper.TimeInterval.create(
+            t_start=t_start,
+            dt_start=10.0,
+            dt_min=1e-3,
+            dt_max=1e3,
+            constraints=[
+                pp.time_stepper.TargetNonlinearIterations(
+                    iter_min=4,
+                    iter_max=7,
+                    increase_factor=2.5,
+                    decrease_factor=0.6,
+                    retry_factor=0.2,
+                )
+            ],
+        )
+        for t_start in (0.0, 1e4)
+    ]
+    time_manager = pp.TimeManager(
+        schedule=pp.time_stepper.Schedule(intervals, t_end=2e4)
+    )
+    scheduler = pp.time_stepper.TimeScheduler(
+        time_manager=time_manager, schedule=time_manager.schedule
+    )
+    log = tmp_path / "growth_cap.jsonl"
+    driver._cap_dt_by_well_flow_growth(
+        SimpleNamespace(scheduler=scheduler), ["w"], 0.5, log
+    )
+    assert all(len(interval.constraints) == 2 for interval in intervals)
+    model = SimpleNamespace(time_manager=time_manager)
+
+    def next_dt(converged: bool) -> float:
+        return scheduler.compute_next_time_step(
+            time_manager=time_manager,
+            success=converged,
+            context={
+                "model": model,
+                "nonlinear_solver_status": _newton_status(converged, 2),
+            },
+        )
+
+    # Accepted 0 -> 10 s: no estimate yet, so the iteration count alone sets dt.
+    time_manager.time, time_manager.dt = 10.0, 10.0
+    assert next_dt(True) == pytest.approx(25.0)
+    # Accepted 10 -> 35 s with the flux doubled: λ = 0.02 /s caps dt at 25 s.
+    time_manager.time, time_manager.dt = 35.0, 25.0
+    assert next_dt(True) == pytest.approx(25.0)
+    # A failed attempt is retried at the iteration-count control's 0.2 dt.
+    assert next_dt(False) == pytest.approx(5.0)
+    # Accepted 35 -> 40 s, from the flux of the last accepted step: λ = 1/15 /s.
+    time_manager.time, time_manager.dt = 40.0, 5.0
+    assert next_dt(True) == pytest.approx(7.5)
+    entries = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [e["cap"] for e in entries] == [
+        None,
+        pytest.approx(25.0),
+        pytest.approx(7.5),
+    ]
+
+
+def test_wellhead_fluxes_find_every_named_well(driver, well_model) -> None:
+    """Each named well must give the Darcy flux of its face on the domain boundary,
+    and an unknown name must be refused rather than leave dt uncapped."""
+    names = list(well_model.well_names)
+    fluxes = driver._wellhead_fluxes(well_model, names)
+    assert sorted(fluxes) == sorted(names)
+    with pytest.raises(ValueError, match="no-such-well"):
+        driver._wellhead_fluxes(well_model, [*names, "no-such-well"])
