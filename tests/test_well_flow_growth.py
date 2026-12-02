@@ -146,3 +146,21 @@ def test_wellhead_fluxes_find_every_named_well(well_model) -> None:
     assert sorted(fluxes) == sorted(names)
     with pytest.raises(ValueError, match="no-such-well"):
         well_flow_growth.wellhead_fluxes(well_model, [*names, "no-such-well"])
+
+
+def test_cap_is_installed_once_in_intervals_sharing_constraints(tmp_path) -> None:
+    """A TimeManager built from schedule points gives all intervals one constraint
+    list; the cap must still appear once per interval, or every step would consult
+    it several times."""
+    time_manager = pp.TimeManager(schedule=[0.0, 10.0, 20.0], dt_init=1.0)
+    intervals = time_manager.schedule.intervals
+    well_flow_growth.cap_dt_by_well_flow_growth(
+        intervals, ["w"], 0.5, tmp_path / "cap.jsonl"
+    )
+    for interval in intervals:
+        caps = [
+            c
+            for c in interval.constraints
+            if isinstance(c, well_flow_growth.WellFlowGrowthCap)
+        ]
+        assert len(caps) == 1

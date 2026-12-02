@@ -131,8 +131,12 @@ def cap_dt_by_well_flow_growth(
 
     """
     cap = WellFlowGrowthCap(names, fraction, path)
-    for interval in intervals:
-        interval.constraints.append(cap)
+    # Intervals may share one constraint list: PorePy's TimeManager does so when built
+    # from a plain array of schedule points. Appending to it once per interval would
+    # make every step consult the cap several times.
+    lists = {id(interval.constraints): interval.constraints for interval in intervals}
+    for constraints in lists.values():
+        constraints.append(cap)
 
 
 def _append_json_line(path: Path, entry: dict[str, Any]) -> None:
