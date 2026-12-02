@@ -164,3 +164,31 @@ def test_cap_is_installed_once_in_intervals_sharing_constraints(tmp_path) -> Non
             if isinstance(c, well_flow_growth.WellFlowGrowthCap)
         ]
         assert len(caps) == 1
+
+
+def test_runner_caps_every_interval_only_when_asked(tmp_path) -> None:
+    """A geothermal run asked for the cap must carry it in every interval of its
+    schedule, and one not asked must be unchanged; a failure means the option has no
+    effect, or acts on runs that did not ask for it."""
+    from solver_experiments.runner import cap_dt_by_growth
+
+    def model_with_schedule():
+        time_manager = pp.TimeManager(schedule=[0.0, 10.0, 20.0], dt_init=1.0)
+        return SimpleNamespace(time_manager=time_manager)
+
+    uncapped = model_with_schedule()
+    before = [len(i.constraints) for i in uncapped.time_manager.schedule.intervals]
+    cap_dt_by_growth(uncapped, SolverSpec(), tmp_path)
+    after = [len(i.constraints) for i in uncapped.time_manager.schedule.intervals]
+    assert after == before
+
+    capped = model_with_schedule()
+    solver = SolverSpec(growth_dt_fraction=0.5, growth_wells=("production_well",))
+    cap_dt_by_growth(capped, solver, tmp_path)
+    for interval in capped.time_manager.schedule.intervals:
+        (cap,) = [
+            c
+            for c in interval.constraints
+            if isinstance(c, well_flow_growth.WellFlowGrowthCap)
+        ]
+        assert cap.names == ["production_well"] and cap.fraction == 0.5

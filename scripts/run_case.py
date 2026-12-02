@@ -43,6 +43,12 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--max-attempts", type=int)
     parser.add_argument("--dt-min", type=float)
     parser.add_argument("--opening-step", type=float)
+    parser.add_argument(
+        "--growth-dt-fraction",
+        type=float,
+        help="Largest lambda*dt of a step, lambda the growth rate of --growth-wells.",
+    )
+    parser.add_argument("--growth-wells", nargs="+")
     parser.add_argument("--capture-window", type=float, nargs=2)
     parser.add_argument("--telemetry-verbosity", type=int)
     parser.add_argument("--divergence-atol", type=float)
@@ -109,7 +115,7 @@ def build_specs(arguments: argparse.Namespace) -> tuple[CaseSpec, SolverSpec]:
         if name in case_fields
     }
     solver_arguments = {
-        name: tuple(value) if name == "capture_window" else value
+        name: tuple(value) if name in ("capture_window", "growth_wells") else value
         for name, value in given.items()
         if name in solver_fields
     }

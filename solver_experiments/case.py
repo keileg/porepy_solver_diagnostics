@@ -232,6 +232,12 @@ class SolverSpec:
             stepper stops at its end instead of at the schedule points inside it, while
             the wells still follow the full schedule, interpolated at the end of each
             step. `None` keeps the stepper on every schedule point.
+        growth_dt_fraction: Largest λ dt a step may take, for λ the growth rate of
+            the wellhead flux of the wells `growth_wells`
+            (:class:`~solver_experiments.well_flow_growth.WellFlowGrowthCap`). `None`
+            caps nothing.
+        growth_wells: Names of the wells whose flow growth caps dt, e.g.
+            ``("production_well",)``.
         capture_window: Simulation times `(start, end)`: every linear system solved
             for a time in `(start, end]` is saved, with its row and column map, for
             offline analysis (:mod:`~solver_experiments.capture`). `None` saves none.
@@ -259,6 +265,8 @@ class SolverSpec:
     telemetry_verbosity: int = 1
     iteration_target: int | None = None
     opening_step: float | None = None
+    growth_dt_fraction: float | None = None
+    growth_wells: tuple[str, ...] | None = None
     capture_window: tuple[float, float] | None = None
     solver_options: dict[str, Any] = field(default_factory=dict)
 

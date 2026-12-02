@@ -28,6 +28,7 @@ from .case import (
 from .instrumentation import AssemblyTimers, count_capped_dofs, instrument_assembly
 from .metrics import RunMetrics, collect_metrics
 from .restart import SaveStateAt, load_saved_state, start_first_step_from
+from .well_flow_growth import cap_dt_by_well_flow_growth
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,7 @@ def run_case(
     timers.extra = _model_size(model)
 
     instrument_assembly(model, timers)
+    cap_dt_by_growth(model, solver, output_directory)
     recorder = _build_recorder(solver, telemetry_path, model)
     linear_solver = build_case_linear_solver(solver, output_directory)
     nonlinear_solver = build_solver(model, solver, recorder, linear_solver)
@@ -152,6 +154,25 @@ def take_own_opening_step(model, solver: SolverSpec) -> None:
     at_opening = np.isclose(model.time_manager.time, opening, rtol=0.0, atol=1e-6)
     if solver.opening_step is not None and at_opening:
         model.time_manager.dt = solver.opening_step
+
+
+def cap_dt_by_growth(model, solver: SolverSpec, output_directory: Path) -> None:
+    """Cap the model's time steps by the growth of the wells' flows, if asked to.
+
+    The cap's log, ``growth_cap.jsonl``, is appended to line by line, so a stale one
+    from an earlier run into the same directory is removed first.
+
+    """
+    if solver.growth_dt_fraction is None:
+        return
+    log = output_directory / "growth_cap.jsonl"
+    log.unlink(missing_ok=True)
+    cap_dt_by_well_flow_growth(
+        model.time_manager.schedule.intervals,
+        list(solver.growth_wells or ()),
+        solver.growth_dt_fraction,
+        log,
+    )
 
 
 def _prepare_output_directory(output_directory: Path) -> Path:
