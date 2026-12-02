@@ -97,6 +97,9 @@ class WellFlowGrowthCap(pp.time_stepper.TimeStepConstraint):
         if not context["nonlinear_solver_status"].is_converged():
             return np.inf
         model = context["model"]
+        # The scheduler passes the next interval's starting dt when the step ended on
+        # an interval start; the step just taken is still the time manager's dt.
+        dt = model.time_manager.dt
         fluxes = wellhead_fluxes(model, self.names)
         rates = implied_growth_rates(self._previous, fluxes, dt)
         self._previous = fluxes

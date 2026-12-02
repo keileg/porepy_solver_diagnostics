@@ -192,3 +192,37 @@ def test_runner_caps_every_interval_only_when_asked(tmp_path) -> None:
             if isinstance(c, well_flow_growth.WellFlowGrowthCap)
         ]
         assert cap.names == ["production_well"] and cap.fraction == 0.5
+
+
+def test_growth_rate_uses_the_step_taken_at_an_interval_start(
+    monkeypatch, tmp_path
+) -> None:
+    """When a step ends on an interval start, the scheduler hands the constraints the
+    next interval's starting dt; the rate must still come from the step just taken.
+    A failure means λ, and with it the cap, is off by the ratio of the two."""
+    fluxes = iter([{"w": 1.0}, {"w": 2.0}])
+    monkeypatch.setattr(well_flow_growth, "wellhead_fluxes", lambda m, n: next(fluxes))
+    intervals = [
+        pp.time_stepper.TimeInterval.create(
+            t_start=t_start, dt_start=dt_start, dt_min=1e-3, dt_max=1e3
+        )
+        for t_start, dt_start in ((0.0, 10.0), (35.0, 5.0))
+    ]
+    time_manager = pp.TimeManager(schedule=pp.time_stepper.Schedule(intervals, 100.0))
+    scheduler = pp.time_stepper.TimeScheduler(
+        time_manager=time_manager, schedule=time_manager.schedule
+    )
+    log = tmp_path / "growth_cap.jsonl"
+    well_flow_growth.cap_dt_by_well_flow_growth(intervals, ["w"], 0.5, log)
+    context = {
+        "model": SimpleNamespace(time_manager=time_manager),
+        "nonlinear_solver_status": _newton_status(True, 2),
+    }
+    for end, dt in ((10.0, 10.0), (35.0, 25.0)):
+        time_manager.time, time_manager.dt = end, dt
+        scheduler.compute_next_time_step(
+            time_manager=time_manager, success=True, context=dict(context)
+        )
+    last = json.loads(log.read_text().splitlines()[-1])
+    assert last["dt"] == 25.0
+    assert last["cap"] == pytest.approx(0.5 / 0.02)
