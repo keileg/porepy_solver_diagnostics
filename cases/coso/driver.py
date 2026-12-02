@@ -154,6 +154,10 @@ class Variant:
         meshing_arguments: Meshing arguments [m] replacing the script's of the same
             name (e.g. ``{"cell_size_boundary": 1000.0}``); the others are kept. None
             meshes as the script does.
+        growth_dt_fraction: Largest λ dt a main-run step may take, for λ the growth
+            rate of the wellhead flux of the wells ``growth_wells`` (see
+            :class:`_WellFlowGrowthCap`). None caps nothing.
+        growth_wells: Names of the wells whose flow growth caps dt.
 
     """
 
@@ -185,6 +189,8 @@ class Variant:
     wells_first_starts: list[float] | None = None
     chop_well_temperature: float | None = None
     meshing_arguments: dict[str, float] | None = None
+    growth_dt_fraction: float | None = None
+    growth_wells: list[str] | None = None
 
 
 @dataclass
@@ -463,6 +469,13 @@ def _install_hooks(variant: Variant, directory: Path, record: RunRecord) -> None
                     model,
                     variant.chop_well_temperature,
                     directory / "chopped_temperature.jsonl",
+                )
+            if variant.growth_dt_fraction is not None:
+                _cap_dt_by_well_flow_growth(
+                    self.time_stepper,
+                    variant.growth_wells or [],
+                    variant.growth_dt_fraction,
+                    directory / "growth_cap.jsonl",
                 )
             instrument_assembly(model, self._timers)
             count_capped_dofs(self.solver, self._timers)
@@ -2056,7 +2069,15 @@ def _parse_arguments() -> tuple[Variant, Path]:
         type=json.loads,
         help="JSON object of meshing arguments, in m.",
     )
+    parser.add_argument(
+        "--growth-dt-fraction",
+        type=float,
+        help="Largest lambda*dt of a step, lambda the growth rate of --growth-wells.",
+    )
+    parser.add_argument("--growth-wells", nargs="+")
     arguments = parser.parse_args()
+    if arguments.growth_dt_fraction is not None and not arguments.growth_wells:
+        parser.error("--growth-dt-fraction needs --growth-wells.")
     variant = Variant(
         script=arguments.script,
         linear_solver=arguments.linear_solver,
@@ -2102,6 +2123,8 @@ def _parse_arguments() -> tuple[Variant, Path]:
         else {
             name: float(value) for name, value in arguments.meshing_arguments.items()
         },
+        growth_dt_fraction=arguments.growth_dt_fraction,
+        growth_wells=arguments.growth_wells,
     )
     return variant, arguments.directory.resolve()
 
