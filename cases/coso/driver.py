@@ -394,6 +394,10 @@ def _install_hooks(variant: Variant, directory: Path, record: RunRecord) -> None
         _install_stop_rule(model, variant, record)
         if variant.initialize_without_wells:
             _leave_wells_out(model)
+            # This process is the initialisation only, so the state it saves is
+            # prepared and validated under the initialisation's parameters too, e.g.
+            # boundary types that differ from the main run's.
+            model.params.update(kwargs.get("initialization_params") or {})
         if variant.state_without_wells is not None:
             _start_from_state_without_wells(model, variant.state_without_wells)
             record.phases_done.append("initialization")
@@ -777,10 +781,9 @@ def _start_from_state_without_wells(model, path: Path) -> None:
     The matrix, fracture and intersection state (variables at all iterate and time
     indices, boundary values, reference values) is copied from the saved state; the
     wells, their junctions and their interfaces keep the model's initial condition.
-    The resulting state is made the reference state, as the initialisation pipeline
-    does with its steady state, so that the reference stress and porosity are those of
-    the start of the main run. The full model is not validated as a steady state: with
-    wells added it is not one.
+    The resulting state is made the reference state of the main run (see
+    :func:`_set_main_run_reference`). The full model is not validated as a steady
+    state: with wells added it is not one.
 
     """
     saved = dict(np.load(path))
@@ -802,13 +805,41 @@ def _start_from_state_without_wells(model, path: Path) -> None:
             stored[name] = array.copy()
         else:
             stored.setdefault(name, {})[index] = array.copy()
+    _set_main_run_reference(model)
     model.update_derived_quantities()
-    initialization_module._set_state_as_reference(model)
     model.save_data_time_step()
     logger.info(
         f"Started from the well-free state {path}: {len(matches)} grids copied, "
         f"wells at their initial condition."
     )
+
+
+def _set_main_run_reference(model) -> None:
+    """Make the copied initialised state the reference state of the main run.
+
+    The variables' reference values become their current values, the wells' initial
+    condition included. The boundary values and their references become those of the
+    main run's own boundary conditions, the references evaluated at the first data
+    time as the initialisation pipeline does, so that the boundary data enter the
+    stress only through their change during the main run.
+
+    The reference stress stays the one the initialisation found and saved. Re-deriving
+    it here would evaluate the initialisation's boundary data under the main run's
+    boundary types, which is wrong next to the boundary when the two differ, e.g.
+    lithostatic tractions in the initialisation and displacement in the main run.
+
+    """
+    equation_system = model.equation_system
+    equation_system.set_variable_values(
+        equation_system.get_variable_values(iterate_index=0), reference=True
+    )
+    time_manager = model.time_manager
+    clock = time_manager.time
+    time_manager.time = time_manager.time_init + time_manager.dt_init
+    model.update_all_boundary_conditions()
+    model.set_boundary_reference_values()
+    time_manager.time = clock
+    model.update_all_boundary_conditions()
 
 
 def _restart_point(state: Path) -> dict[str, Any]:
