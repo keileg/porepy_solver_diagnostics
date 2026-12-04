@@ -1,0 +1,19 @@
+# Ownership by container. Every agent container pushes with Eirik's GitHub login, so a
+# CODEOWNERS entry cannot tell containers apart: each rule names @keileg, and the
+# container that owns the path is stated in the comment above it. The other agent
+# reviews changes to a path it does not own; the coordinator will do so once it exists.
+
+# Shared core: needs a review by the container that did not write the change.
+*                                   @keileg
+/cases/coso/                        @keileg
+/solver_experiments/                @keileg
+/scripts/                           @keileg
+/tests/                             @keileg
+
+# Owned by thm-wells.
+/analysis/thm-wells/                @keileg
+/cases/coso/analysis/thm-wells/     @keileg
+
+# Owned by thm-solvers.
+/analysis/thm-solvers/              @keileg
+/cases/coso/analysis/thm-solvers/   @keileg
