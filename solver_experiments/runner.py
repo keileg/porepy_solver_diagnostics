@@ -26,7 +26,8 @@ from .case import (
     build_solver,
 )
 from .instrumentation import AssemblyTimers, count_capped_dofs, instrument_assembly
-from .metrics import RunMetrics, collect_metrics
+from .metrics import HARNESS_ROOT, RunMetrics, collect_metrics
+from .provenance import repository_state
 from .restart import SaveStateAt, load_saved_state, start_first_step_from
 from .well_flow_growth import cap_dt_by_well_flow_growth
 
@@ -131,6 +132,8 @@ def run_case(
         linear_solver=linear_solver.record.summary(),
         telemetry_path=telemetry_path if recorder is not None else None,
         expensive_iterations=model.time_manager.iter_optimal_range[1],
+        case_state=repository_state(HARNESS_ROOT),
+        resumed_from=_resumed_from(restart_from, restart_state, initial_iterate),
     )
     (output_directory / "metrics.json").write_text(
         json.dumps(metrics.as_dict(), indent=2, sort_keys=True, default=_json_default)
@@ -268,3 +271,8 @@ def _as_data(spec: CaseSpec | SolverSpec) -> dict[str, Any]:
         name: list(value) if isinstance(value, tuple) else value
         for name, value in vars(spec).items()
     }
+
+
+def _resumed_from(*sources: Path | None) -> str | None:
+    """The first of the saved runs or states a run started from, as text."""
+    return next((str(source) for source in sources if source is not None), None)
