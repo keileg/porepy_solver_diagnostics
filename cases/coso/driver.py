@@ -135,6 +135,10 @@ class Variant:
             :func:`_start_from_state_without_wells`).
         save_state_at: Simulated times [s] of the main run at which to save the full
             model state, for a later run to restart from (see :class:`_SaveStateAt`).
+        save_state_every_hours: Also save the state at the first time step reached
+            after this much wall-clock time since the last save, so that a reset
+            loses at most this much (see :class:`_SaveStateEvery`). Passive: the
+            time steps are unchanged. None saves only at ``save_state_at``.
         restart_from: A ``state_<time>s.npz`` saved by an earlier run's
             ``save_state_at``, to start the main run from at that time, skipping the
             initialisation (see :func:`_resume_time_stepping_at` and
@@ -197,6 +201,7 @@ class Variant:
     initialize_without_wells: bool = False
     state_without_wells: Path | None = None
     save_state_at: list[float] | None = None
+    save_state_every_hours: float | None = None
     restart_from: Path | None = None
     freeze_well_upwind_after: int | None = None
     record_well_upwind: bool = False
@@ -306,7 +311,7 @@ def run(variant: Variant, directory: Path) -> RunRecord:
     tree = _snapshot_coso(directory, variant)
     record = RunRecord(variant=asdict(variant))
     record.provenance = provenance(
-        _case_state(tree, variant), resumed_from_state(variant.restart_from)
+        _case_state(tree, variant), _resumed_from(variant.restart_from)
     )
     if variant.restart_from is not None:
         _resume_time_stepping_at(tree, _restart_point(variant.restart_from))
@@ -951,14 +956,25 @@ def _restart_point(state: Path) -> dict[str, Any]:
     return json.loads(state.with_suffix(".json").read_text())
 
 
+def _resumed_from(state: Path | None) -> dict[str, Any] | None:
+    """Where a resumed run came from: the saved state, its run and its time."""
+    if state is None:
+        return None
+    return resumed_from_state(state, _restart_point(state)["time"])
+
+
 def _resume_time_stepping_at(tree: Path, restart: dict[str, Any]) -> None:
     """Make the script's main time stepper start at a saved time, with the saved dt.
 
     The scheduler starts at the first point of its schedule, whatever the model's
     time, so the schedule is cut at the saved time, as Coso's own restart
-    (``RESTART_FROM_CRASH`` in ``run_example_3.py``) does. The saved time must be a
-    schedule point: each interval's largest step is half its length, so cutting an
-    interval would change the steps taken after the restart.
+    (``RESTART_FROM_CRASH`` in ``run_example_3.py``) does.
+
+    A saved time inside an interval (a save by wall-clock time, see
+    :class:`_SaveStateEvery`)
+    cuts that interval: it then starts at the saved time and ends where it did, and
+    keeps the largest step of the whole interval, which is half its length. Cutting
+    the largest step with the interval would change the steps taken after the restart.
 
     """
     sys.path.insert(0, str(tree))
@@ -966,25 +982,42 @@ def _resume_time_stepping_at(tree: Path, restart: dict[str, Any]) -> None:
     build = time_stepping.time_steppers_coso
 
     def resumed(schedule, *args, is_transition=None, interval_names=None, **kwargs):
-        (points,) = np.nonzero(
-            np.isclose(schedule, restart["time"], rtol=1e-12, atol=0.0)
-        )
-        if points.size != 1:
-            raise ValueError(
-                f"The restart time {restart['time']} s is not a schedule point."
-            )
-        first = int(points[0])
+        schedule = np.asarray(schedule, dtype=float)
+        first, cut_length = _interval_to_resume(schedule, restart["time"])
+        cut = schedule[first:]
+        if cut_length is not None:
+            cut = np.concatenate([[restart["time"]], cut[1:]])
         time_stepper, initialization_stepper = build(
-            schedule[first:],
+            cut,
             *args,
             is_transition=None if is_transition is None else is_transition[first:],
             interval_names=None if interval_names is None else interval_names[first:],
             **{**kwargs, "dt_start_first": restart["dt"]},
         )
+        if cut_length is not None:
+            first_interval = time_stepper.time_manager.schedule.intervals[0]
+            first_interval.dt_max = cut_length / kwargs.get("dt_max_divisor", 2.0)
         time_stepper.time_manager.time_index = restart["time_index"]
         return time_stepper, initialization_stepper
 
     time_stepping.time_steppers_coso = resumed
+
+
+def _interval_to_resume(
+    schedule: np.ndarray, restart_time: float
+) -> tuple[int, float | None]:
+    """The interval of ``schedule`` a restart at ``restart_time`` starts in.
+
+    Returns its index, and its full length if the restart time lies inside it (None
+    if the time is a schedule point, so that the interval is not cut).
+    """
+    (points,) = np.nonzero(np.isclose(schedule, restart_time, rtol=1e-12, atol=0.0))
+    if points.size == 1:
+        return int(points[0]), None
+    if points.size == 0 and schedule[0] < restart_time < schedule[-1]:
+        first = int(np.searchsorted(schedule, restart_time) - 1)
+        return first, float(schedule[first + 1] - schedule[first])
+    raise ValueError(f"The restart time {restart_time} s is outside the schedule.")
 
 
 def _use_scaled_iteration_target(tree: Path, target: int) -> None:
@@ -1636,7 +1669,7 @@ class _Phase:
             telemetry_path=self.telemetry_path,
             expensive_iterations=15,
             case_state=_case_state(self.directory / "coso", self.variant),
-            resumed_from=resumed_from_state(self.variant.restart_from),
+            resumed_from=_resumed_from(self.variant.restart_from),
         )
         path = self.directory / f"metrics_{self.name}.json"
         path.write_text(
@@ -1965,26 +1998,80 @@ class _SaveStateAt(pp.models.model_runner.EarlyStopCriterion):
             time_manager.time, self.save_time, rtol=1e-12, atol=0.0
         )
         if reached and not self.saved:
-            stem = self.directory / f"state_{time_manager.time:.0f}s"
-            ModelStateStorage(stem.with_suffix(".npz")).save_state(model)
-            stem.with_suffix(".json").write_text(
-                json.dumps(
-                    {
-                        "time": time_manager.time,
-                        "dt": time_manager.dt,
-                        "time_index": time_manager.time_index,
-                        "requested_time": self.save_time,
-                    }
-                )
-            )
+            _save_state(model, self.directory, requested_time=self.save_time)
             self.saved = True
         return pp.models.model_runner.EarlyStopNotRequested()
+
+
+def _save_state(model, directory: Path, requested_time: float | None) -> Path:
+    """Write ``state_<time>s.npz`` and its ``.json`` for the model's current time.
+
+    The ``.json`` has ``requested_time`` only for a save asked for by schedule point.
+    Returns the path of the ``.npz``.
+    """
+    time_manager = model.time_manager
+    stem = directory / f"state_{time_manager.time:.0f}s"
+    ModelStateStorage(stem.with_suffix(".npz")).save_state(model)
+    saved = {
+        "time": time_manager.time,
+        "dt": time_manager.dt,
+        "time_index": time_manager.time_index,
+    }
+    if requested_time is not None:
+        saved["requested_time"] = requested_time
+    stem.with_suffix(".json").write_text(json.dumps(saved))
+    return stem.with_suffix(".npz")
+
+
+class _SaveStateEvery(pp.models.model_runner.EarlyStopCriterion):
+    """Save the model state whenever a wall-clock interval has passed; never stop.
+
+    A reset of the machine then costs at most this interval of work. Like
+    :class:`_SaveStateAt` it is checked after every time-step attempt and saves
+    whatever accepted step the model is at, so the time steps are not changed.
+
+    Only the latest such save is kept, so that the disk use stays bounded. A state that
+    exists already, at the same time, is left alone: that is a scheduled save, which
+    must stay.
+
+    """
+
+    def __init__(
+        self, interval_seconds: float, directory: Path, clock=time.monotonic
+    ) -> None:
+        self.interval_seconds = interval_seconds
+        self.directory = directory
+        self.clock = clock
+        self.last_save = clock()
+        self.previous: Path | None = None
+
+    def simulation_should_stop(self, model):
+        if self.clock() - self.last_save >= self.interval_seconds:
+            self.last_save = self.clock()
+            if not self._already_saved(model.time_manager.time):
+                saved = _save_state(model, self.directory, requested_time=None)
+                self._delete_previous()
+                self.previous = saved
+        return pp.models.model_runner.EarlyStopNotRequested()
+
+    def _already_saved(self, time_reached: float) -> bool:
+        stem = self.directory / f"state_{time_reached:.0f}s"
+        return stem.with_suffix(".json").exists()
+
+    def _delete_previous(self) -> None:
+        if self.previous is not None:
+            self.previous.unlink(missing_ok=True)
+            self.previous.with_suffix(".json").unlink(missing_ok=True)
 
 
 def _stop_criteria(variant: Variant, directory: Path) -> list:
     criteria: list = [
         _SaveStateAt(save_time, directory) for save_time in variant.save_state_at or []
     ]
+    if variant.save_state_every_hours is not None:
+        criteria.append(
+            _SaveStateEvery(variant.save_state_every_hours * 3600.0, directory)
+        )
     if variant.stop_after is not None:
         criteria.append(_StopAfter(variant.stop_after))
     return criteria
@@ -2099,6 +2186,11 @@ def _parse_arguments() -> tuple[Variant, Path]:
     parser.add_argument("--initialize-without-wells", action="store_true")
     parser.add_argument("--state-without-wells", type=Path)
     parser.add_argument("--save-state-at-days", type=float, nargs="+")
+    parser.add_argument(
+        "--save-state-every-hours",
+        type=float,
+        help="Also save the state after this much wall-clock time since the last save.",
+    )
     parser.add_argument("--restart-from", type=Path)
     parser.add_argument("--freeze-well-upwind-after", type=int)
     parser.add_argument("--record-well-upwind", action="store_true")
@@ -2164,6 +2256,7 @@ def _parse_arguments() -> tuple[Variant, Path]:
         save_state_at=None
         if arguments.save_state_at_days is None
         else [days * pp.DAY for days in arguments.save_state_at_days],
+        save_state_every_hours=arguments.save_state_every_hours,
         restart_from=None
         if arguments.restart_from is None
         else arguments.restart_from.resolve(),
