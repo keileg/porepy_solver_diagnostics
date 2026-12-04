@@ -1,0 +1,443 @@
+"""Run a plan of jobs one at a time, and keep going when one of them fails or hangs.
+
+The plan is a JSON file (see ``make_series_plan.py`` for one). The supervisor
+
+- waits until no other process matching ``wait_for_pattern`` runs, and until enough
+  memory is available, before it starts a job;
+- runs the jobs in order, one at a time, each in its own process group;
+- kills a job whose log has not changed for ``stall_seconds``, or which has run longer
+  than ``budget_seconds``;
+- retries a crashed or stalled job once, from its latest saved state if it has one;
+- skips the jobs that depend on a job that failed, and carries on with the rest;
+- records every decision in an alerts file, and its state in a heartbeat file and a
+  state file, so that a supervisor started again continues where the last one stopped:
+  a job that was running is adopted if its process is still alive, and counted as
+  crashed if not.
+
+Run it through ``resume_supervisor.sh``, which can be run again at any time: a second
+supervisor on the same plan exits at once, since the first holds the lock.
+
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+DEFAULTS: dict[str, Any] = {
+    "wait_for_pattern": "cases/coso/driver.py",
+    "min_available_gb": 5.0,
+    "memory_wait_seconds": 1800.0,
+    "poll_seconds": 30.0,
+}
+JOB_DEFAULTS: dict[str, Any] = {
+    "depends": [],
+    "env": {},
+    "budget_seconds": 12 * 3600.0,
+    "stall_seconds": 2700.0,
+    "expect_files": [],
+    "expect_json": None,
+    "retry_cmd": None,
+    "checkpoint_glob": None,
+}
+MAX_ATTEMPTS = 2
+KILL_GRACE_SECONDS = 20.0
+
+
+def fill(
+    text: str,
+    run_dir: str,
+    checkpoint: Path | None,
+    state: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Insert the run directory, the checkpoint and other jobs' run directories.
+
+    ``{run_dir_of:<job>}`` becomes the directory of the latest attempt of that job, so
+    that a job can read the output of one it depends on even if that was retried.
+    Plain replacement rather than ``str.format``, since commands may hold braces.
+    """
+    text = text.replace("{run_dir}", run_dir).replace("{checkpoint}", str(checkpoint))
+    for name in re.findall(r"\{run_dir_of:([^}]+)\}", text):
+        text = text.replace(f"{{run_dir_of:{name}}}", state[name]["run_dirs"][-1])
+    return text
+
+
+class Supervisor:
+    """Runs the jobs of one plan.
+
+    Parameters:
+        plan: The parsed plan file.
+        plan_path: Where the plan lives; its directory holds the state, heartbeat,
+            alerts and lock files.
+
+    """
+
+    def __init__(self, plan: dict[str, Any], plan_path: Path) -> None:
+        self.settings = {**DEFAULTS, **{k: v for k, v in plan.items() if k != "jobs"}}
+        self.jobs = [{**JOB_DEFAULTS, **job} for job in plan["jobs"]]
+        folder = plan_path.parent
+        self.state_path = folder / "state.json"
+        self.heartbeat_path = folder / "heartbeat.json"
+        self.alerts_path = folder / "alerts.log"
+        self.lock_path = folder / "supervisor.lock"
+        self.state = self._load_state()
+        self.stop_requested = False
+        self.child: subprocess.Popen | None = None
+
+    # State and records -------------------------------------------------------------
+    def _load_state(self) -> dict[str, dict[str, Any]]:
+        if self.state_path.exists():
+            return json.loads(self.state_path.read_text())
+        return {}
+
+    def _save_state(self) -> None:
+        temporary = self.state_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.state, indent=2))
+        os.replace(temporary, self.state_path)
+
+    def _job_state(self, job: dict[str, Any]) -> dict[str, Any]:
+        return self.state.setdefault(
+            job["name"],
+            {
+                "status": "pending",
+                "attempts": 0,
+                "run_dirs": [],
+                "exit_codes": [],
+                "reason": None,
+            },
+        )
+
+    def alert(self, level: str, job: str, message: str) -> None:
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {level} {job}: {message}"
+        print(line, flush=True)
+        with self.alerts_path.open("a") as handle:
+            handle.write(line + "\n")
+
+    def heartbeat(self, current: str | None, activity_age: float | None) -> None:
+        payload = {
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "supervisor_pid": os.getpid(),
+            "current_job": current,
+            "child_pid": None if self.child is None else self.child.pid,
+            "seconds_since_log_activity": activity_age,
+            "jobs": {name: s["status"] for name, s in self.state.items()},
+        }
+        temporary = self.heartbeat_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload, indent=2))
+        os.replace(temporary, self.heartbeat_path)
+
+    # Main loop ---------------------------------------------------------------------
+    def run(self) -> int:
+        """Run all jobs; returns the number of jobs that did not finish successfully."""
+        signal.signal(signal.SIGTERM, self._request_stop)
+        signal.signal(signal.SIGINT, self._request_stop)
+        self.alert("INFO", "supervisor", f"started, pid {os.getpid()}")
+        for job in self.jobs:
+            if self.stop_requested:
+                break
+            state = self._job_state(job)
+            if state["status"] in ("done", "failed", "skipped"):
+                continue
+            if not self._dependencies_done(job, state):
+                continue
+            try:
+                self._run_job(job, state)
+            except Exception as error:  # One job's trouble must not end the queue.
+                state.update(status="failed", reason=f"supervisor error: {error!r}")
+                self._save_state()
+                self._kill_child("supervisor error")
+                self.child = None
+                self.alert("ERROR", job["name"], f"failed: {state['reason']}")
+        unfinished = [n for n, s in self.state.items() if s["status"] != "done"]
+        self.heartbeat(None, None)
+        self.alert(
+            "INFO" if not unfinished else "WARN",
+            "supervisor",
+            "stopped on request"
+            if self.stop_requested
+            else f"queue finished, not done: {unfinished or 'none'}",
+        )
+        return len(unfinished)
+
+    def _request_stop(self, *_: object) -> None:
+        self.stop_requested = True
+        self._kill_child("supervisor asked to stop")
+
+    def _dependencies_done(self, job: dict[str, Any], state: dict[str, Any]) -> bool:
+        for dependency in job["depends"]:
+            if self.state.get(dependency, {}).get("status") != "done":
+                state["status"] = "skipped"
+                state["reason"] = f"dependency {dependency} is not done"
+                self._save_state()
+                self.alert("WARN", job["name"], f"skipped: {state['reason']}")
+                return False
+        return True
+
+    def _run_job(self, job: dict[str, Any], state: dict[str, Any]) -> None:
+        if state["status"] == "running" and self._adopt(job, state):
+            return
+        if state["status"] == "running":
+            self._finish_attempt(job, state, None, "crashed: process gone")
+        while state["attempts"] < MAX_ATTEMPTS and state["status"] != "failed":
+            if self.stop_requested or not self._wait_until_free(job):
+                return
+            reason = self._attempt(job, state)
+            if reason is None:
+                return
+            if "budget" in reason:
+                break
+        if state["status"] != "done":
+            state["status"] = "failed"
+            self._save_state()
+            self.alert("ERROR", job["name"], f"failed: {state['reason']}")
+
+    # One attempt -------------------------------------------------------------------
+    def _attempt(self, job: dict[str, Any], state: dict[str, Any]) -> str | None:
+        """Run the job once. Returns None on success, else the reason for failure."""
+        state["attempts"] += 1
+        attempt = state["attempts"]
+        base = job["run_dir"]
+        run_dir = base if attempt == 1 else f"{base}_a{attempt}"
+        checkpoint = self._latest_checkpoint(job, state)
+        template = job["cmd"]
+        if attempt > 1 and job["retry_cmd"] and checkpoint is not None:
+            template = job["retry_cmd"]
+        command = [fill(part, run_dir, checkpoint, self.state) for part in template]
+        log_path = Path(fill(job["log"], run_dir, checkpoint))
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        state["run_dirs"].append(run_dir)
+        self.child = subprocess.Popen(
+            command,
+            cwd=job.get("cwd"),
+            env={**os.environ, **job["env"]},
+            stdout=log_path.open("ab"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        state.update(
+            status="running",
+            pid=self.child.pid,
+            started=time.time(),
+            log=str(log_path),
+            command=command,
+        )
+        self._save_state()
+        how = "from " + str(checkpoint) if template is job["retry_cmd"] else "fresh"
+        self.alert(
+            "INFO", job["name"], f"attempt {attempt} started ({how}) in {run_dir}"
+        )
+        exit_code, reason = self._watch(job, state, self.child.poll, self.child.wait)
+        self.child = None
+        return self._finish_attempt(job, state, exit_code, reason)
+
+    def _adopt(self, job: dict[str, Any], state: dict[str, Any]) -> bool:
+        """Continue to watch a job whose process outlived the previous supervisor."""
+        pid = state.get("pid")
+        if not pid or not self._group_alive(pid):
+            return False
+        self.alert("INFO", job["name"], f"adopted running process {pid}")
+
+        def poll() -> int | None:
+            return None if self._group_alive(pid) else 0
+
+        exit_code, reason = self._watch(job, state, poll, None)
+        self._finish_attempt(job, state, exit_code, reason)
+        return True
+
+    @staticmethod
+    def _group_alive(pgid: int) -> bool:
+        """Whether any live process belongs to the process group ``pgid``."""
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_text().split(")")[-1].split()
+            except OSError:
+                continue
+            if fields[0] != "Z" and int(fields[2]) == pgid:
+                return True
+        return False
+
+    def _watch(self, job, state, poll, wait) -> tuple[int | None, str | None]:
+        """Wait for the process, killing it on a stall or when over budget."""
+        log_path = Path(state["log"])
+        while poll() is None:
+            time.sleep(self.settings["poll_seconds"])
+            age = self._seconds_since_activity(log_path)
+            self.heartbeat(job["name"], age)
+            if time.time() - state["started"] > job["budget_seconds"]:
+                self._kill_pid(state["pid"], "over its wall-time budget")
+                return None, "killed: over its wall-time budget"
+            if age is not None and age > job["stall_seconds"]:
+                self._kill_pid(state["pid"], f"no log activity for {age:.0f} s")
+                return None, f"killed: no log activity for {age:.0f} s"
+            if self.stop_requested:
+                return None, "supervisor stopped"
+        code = wait() if wait is not None else None
+        return code, None
+
+    @staticmethod
+    def _seconds_since_activity(log_path: Path) -> float | None:
+        try:
+            return time.time() - log_path.stat().st_mtime
+        except OSError:
+            return None
+
+    def _finish_attempt(self, job, state, exit_code, reason) -> str | None:
+        """Judge an ended attempt. Returns None if the job is done."""
+        state["exit_codes"].append(exit_code)
+        if reason is None and exit_code not in (0, None):
+            reason = f"exit code {exit_code}"
+        if reason is None:
+            reason = self._unmet_expectation(job, state)
+        if reason is None:
+            state.update(status="done", reason=None)
+            self._save_state()
+            self.alert("INFO", job["name"], f"done in {state['run_dirs'][-1]}")
+            return None
+        state.update(status="pending", reason=reason)
+        self._save_state()
+        self.alert("WARN", job["name"], f"attempt {state['attempts']} ended: {reason}")
+        return reason
+
+    def _unmet_expectation(self, job, state) -> str | None:
+        run_dir = Path(state["run_dirs"][-1])
+        for name in job["expect_files"]:
+            if not (run_dir / name).exists():
+                return f"expected file {name} is missing"
+        spec = job["expect_json"]
+        if spec is not None:
+            try:
+                value = json.loads((run_dir / spec["file"]).read_text()).get(
+                    spec["key"]
+                )
+            except (OSError, ValueError):
+                return f"cannot read {spec['file']}"
+            if value != spec["value"]:
+                return (
+                    f"{spec['file']}: {spec['key']} is {value!r}, not {spec['value']!r}"
+                )
+        return None
+
+    def _latest_checkpoint(self, job, state) -> Path | None:
+        pattern = job["checkpoint_glob"]
+        if pattern is None:
+            return None
+        candidates: list[tuple[float, Path]] = []
+        for run_dir in state["run_dirs"]:
+            pattern_here = os.path.join(
+                job.get("cwd") or ".", fill(pattern, run_dir, None)
+            )
+            for found in glob.glob(pattern_here):
+                path = Path(found)
+                match = re.search(r"state_(\d+)s\.npz$", path.name)
+                if match and path.with_suffix(".json").exists():
+                    candidates.append((float(match.group(1)), path))
+        return max(candidates)[1] if candidates else None
+
+    # Waiting and killing -------------------------------------------------------------
+    def _wait_until_free(self, job: dict[str, Any]) -> bool:
+        """Wait for other simulations to end and for memory. False if asked to stop."""
+        pattern = self.settings["wait_for_pattern"]
+        started = time.time()
+        announced = False
+        while not self.stop_requested:
+            others = self._other_processes(pattern)
+            if not others:
+                break
+            if not announced:
+                self.alert("INFO", job["name"], f"waiting for process(es) {others}")
+                announced = True
+            self.heartbeat(f"waiting for {others}", None)
+            time.sleep(self.settings["poll_seconds"])
+        while not self.stop_requested:
+            available = self._available_gb()
+            if available >= self.settings["min_available_gb"]:
+                return True
+            if time.time() - started > self.settings["memory_wait_seconds"]:
+                self.alert(
+                    "WARN", job["name"], f"starting with only {available:.1f} GB"
+                )
+                return True
+            time.sleep(self.settings["poll_seconds"])
+        return False
+
+    @staticmethod
+    def _other_processes(pattern: str) -> list[int]:
+        """Processes running a program that has ``pattern`` among its arguments.
+
+        Shells are ignored: a shell whose command line merely mentions the pattern
+        (a ``bash -c`` that greps for it, say) is not a simulation.
+        """
+        own = os.getpid()
+        found = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit() or int(entry.name) == own:
+                continue
+            try:
+                arguments = (entry / "cmdline").read_bytes().decode().split("\0")
+                status = (entry / "stat").read_text().split(")")[-1].split()[0]
+            except OSError:
+                continue
+            program = os.path.basename(arguments[0])
+            is_shell = program in ("bash", "sh", "zsh", "dash")
+            names_pattern = any(a.endswith(pattern) for a in arguments[1:])
+            if names_pattern and not is_shell and status != "Z":
+                if "supervisor.py" not in " ".join(arguments):
+                    found.append(int(entry.name))
+        return found
+
+    @staticmethod
+    def _available_gb() -> float:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable"):
+                return int(line.split()[1]) / 1e6
+        return float("inf")
+
+    def _kill_child(self, why: str) -> None:
+        if self.child is not None:
+            self._kill_pid(self.child.pid, why)
+
+    def _kill_pid(self, pid: int, why: str) -> None:
+        self.alert("WARN", "supervisor", f"killing process group of {pid}: {why}")
+        for sig, grace in ((signal.SIGTERM, KILL_GRACE_SECONDS), (signal.SIGKILL, 5.0)):
+            try:
+                os.killpg(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                return
+            deadline = time.time() + grace
+            while time.time() < deadline:
+                if self.child is not None and self.child.pid == pid:
+                    self.child.poll()
+                if not self._group_alive(pid):
+                    return
+                time.sleep(0.2)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan", type=Path)
+    plan_path = parser.parse_args().plan.resolve()
+    plan = json.loads(plan_path.read_text())
+    supervisor = Supervisor(plan, plan_path)
+    lock = supervisor.lock_path.open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another supervisor holds the lock on this plan", file=sys.stderr)
+        return 0
+    return min(supervisor.run(), 255)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

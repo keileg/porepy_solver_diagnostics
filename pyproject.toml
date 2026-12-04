@@ -8,3 +8,5 @@ select = ["E501"]
 # Frozen scripts that produced cited findings: their printed tables stay as written.
 "analysis/thm-wells/*" = ["E501"]
 "cases/coso/analysis/thm-wells/*" = ["E501"]
+# Scripts that findings cite, committed as they ran.
+"**/analysis/thm-solvers/**" = ["E501"]
