@@ -1,0 +1,11 @@
+# Coarse runscript_1 (cell sizes 1272/304/152 m) restarted at the schedule point
+# 165600 s from the saved state beside this file: the first nine attempts, three of them
+# failing. About 3 minutes, 0.8 GB, single thread.
+command = [
+  "python", "cases/coso/driver.py", "runscript_1", "{output}",
+  "--linear-solver", "thm_factory", "--gmres-restart", "400", "--cap",
+  "--meshing-arguments", '{"cell_size_boundary": 1272, "cell_size_fracture": 304, "cell_size_min": 152}',
+  "--restart-from", "{fingerprint}/state_165600s.npz",
+  "--stop-after-days", "1.9224",
+]
+telemetry = "telemetry_main.jsonl"
