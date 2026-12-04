@@ -63,7 +63,8 @@ from solver_experiments.linear_solvers import (
     backward_error,
     build_linear_solver,
 )
-from solver_experiments.metrics import collect_metrics
+from solver_experiments.metrics import collect_metrics, provenance
+from solver_experiments.provenance import committed_state
 from solver_experiments.well_flow_growth import cap_dt_by_well_flow_growth
 
 logger = logging.getLogger(__name__)
@@ -225,6 +226,7 @@ class RunRecord:
     phases_done: list[str] = field(default_factory=list)
     peak_memory_gb: float | None = None
     stop_rule: str | None = None
+    provenance: dict[str, Any] = field(default_factory=dict)
 
 
 class _MeshOnlyDone(Exception):
@@ -302,6 +304,10 @@ def run(variant: Variant, directory: Path) -> RunRecord:
     """
     tree = _snapshot_coso(directory, variant)
     record = RunRecord(variant=asdict(variant))
+    record.provenance = provenance(
+        committed_state(COSO_REPOSITORY, COSO_COMMIT),
+        None if variant.restart_from is None else str(variant.restart_from),
+    )
     if variant.restart_from is not None:
         _resume_time_stepping_at(tree, _restart_point(variant.restart_from))
     if variant.iteration_target is not None:
@@ -1596,6 +1602,10 @@ class _Phase:
             linear_solver=self.linear_solver.record.summary(),
             telemetry_path=self.telemetry_path,
             expensive_iterations=15,
+            case_state=committed_state(COSO_REPOSITORY, COSO_COMMIT),
+            resumed_from=None
+            if self.variant.restart_from is None
+            else str(self.variant.restart_from),
         )
         path = self.directory / f"metrics_{self.name}.json"
         path.write_text(

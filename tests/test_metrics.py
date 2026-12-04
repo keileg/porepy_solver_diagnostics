@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from solver_experiments.metrics import (
+    collect_metrics,
     classification_summary,
     diagnosis,
     group_by_attempt,
@@ -189,3 +190,31 @@ def test_classification_summary_reports_costly_attempts_with_evidence() -> None:
             "labels": {"L": {"failed_solves_at_iterations": [2]}},
         }
     ]
+
+
+def test_metrics_provenance_names_code_environment_and_start() -> None:
+    """A failure means a run's metrics file no longer identifies what produced it."""
+    case_state = {"commit": "a" * 40, "tree": "b" * 40, "dirty": False}
+
+    metrics = collect_metrics(
+        case_id="case",
+        solver_id="solver",
+        case={},
+        solver={},
+        success=True,
+        failure_reason=None,
+        timing={},
+        linear_solver={},
+        telemetry_path=None,
+        expensive_iterations=15,
+        case_state=case_state,
+        resumed_from="earlier/state_1s.npz",
+    )
+
+    record = metrics.provenance
+    assert {"porepy", "pp_solvers", "harness", "case", "dirty", "environment"} <= set(
+        record
+    )
+    assert record["case"] == case_state
+    assert record["resumed_from"] == "earlier/state_1s.npz"
+    assert record["boot_id"]

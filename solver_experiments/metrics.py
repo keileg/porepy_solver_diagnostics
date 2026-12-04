@@ -8,10 +8,7 @@ during the run, so the derivation here is grouping and summarising, never recomp
 
 from __future__ import annotations
 
-import importlib.util
-import platform
 import socket
-import subprocess
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -19,6 +16,10 @@ from typing import Any
 
 import numpy as np
 import porepy as pp
+
+from solver_experiments.provenance import collect_provenance
+
+HARNESS_ROOT = Path(__file__).resolve().parents[1]
 
 _ACCEPTED = "successful"
 """`TimeStepperStatusSuccess.serialize()`: the status of an accepted attempt.
@@ -77,8 +78,13 @@ def collect_metrics(
     linear_solver: dict[str, Any],
     telemetry_path: Path | None,
     expensive_iterations: int,
+    case_state: dict[str, Any] | None = None,
+    resumed_from: str | None = None,
 ) -> RunMetrics:
     """Assemble the metrics for one finished run.
+
+    `case_state` is the state of the case's repository and `resumed_from` the saved
+    state the run started from, both recorded in the provenance.
 
     `expensive_iterations` is the upper end of the run's own time-step controller range,
     above which an accepted attempt counts as expensive.
@@ -98,7 +104,7 @@ def collect_metrics(
         iterations=iteration_statistics(records),
         diagnosis=diagnosis(records),
         classification=classification_summary(records, expensive_iterations),
-        provenance=provenance(),
+        provenance=provenance(case_state, resumed_from),
     )
 
 
@@ -329,43 +335,25 @@ def classification_summary(
     }
 
 
-def provenance() -> dict[str, Any]:
-    """Record what the numbers depend on besides the case and solver configuration."""
+def provenance(
+    case_state: dict[str, Any] | None = None, resumed_from: str | None = None
+) -> dict[str, Any]:
+    """Record what the numbers depend on besides the case and solver configuration.
+
+    Parameters:
+        case_state: The state of the case's repository, if the case has one.
+        resumed_from: The saved state the run was resumed from, if any.
+
+    Returns:
+        The record of :func:`~solver_experiments.provenance.collect_provenance`, with
+        the telemetry schema version, the acceptance criterion and the host's name.
+
+    """
     return {
-        "porepy_commit": _git_description(Path(pp.__file__).parents[2]),
-        "pp_solvers_commit": _pp_solvers_commit(),
+        **collect_provenance(
+            harness=HARNESS_ROOT, case=case_state, resumed_from=resumed_from
+        ),
         "telemetry_schema_version": pp.solvers.SCHEMA_VERSION,
         "acceptance_criterion": "porepy-defaults-unfrozen",
         "hostname": socket.gethostname(),
-        "platform": platform.platform(),
-        "python": platform.python_version(),
-        "numpy": np.__version__,
     }
-
-
-def _pp_solvers_commit() -> str | None:
-    """Return the commit of the pp_solvers checkout on the path, without importing."""
-    spec = importlib.util.find_spec("pp_solvers")
-    if spec is None or spec.origin is None:
-        return None
-    return _git_description(Path(spec.origin).parents[2])
-
-
-def _git_description(repository: Path) -> str | None:
-    """Return `<commit>[-dirty]` for a repository, or None if it is not one."""
-    try:
-        commit = subprocess.run(
-            ["git", "-C", str(repository), "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        dirty = subprocess.run(
-            ["git", "-C", str(repository), "status", "--porcelain"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return None
-    return f"{commit}-dirty" if dirty else commit
