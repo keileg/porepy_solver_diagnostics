@@ -3,3 +3,8 @@ line-length = 88
 
 [tool.ruff.lint]
 select = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Frozen scripts that produced cited findings: their printed tables stay as written.
+"analysis/thm-wells/*" = ["E501"]
+"cases/coso/analysis/thm-wells/*" = ["E501"]
