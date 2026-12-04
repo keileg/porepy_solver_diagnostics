@@ -197,3 +197,86 @@ def test_after_a_machine_restart_the_interrupted_job_is_retried(tmp_path):
     assert state["interrupted"]["status"] == "done"
     assert state["interrupted"]["attempts"] == 2
     assert state["next"]["status"] == "done"
+
+
+def state_cut_off_by_a_reset(
+    spec: dict, pid: int, boot_id: str = "another-boot"
+) -> dict:
+    """The state file of a job that was running when the machine was reset."""
+    return {
+        "status": "running",
+        "attempts": 1,
+        "run_dirs": [spec["run_dir"]],
+        "exit_codes": [],
+        "reason": None,
+        "boot_id": boot_id,
+        "pid": pid,
+        "command": ["gone"],
+        "log": spec["log"],
+        "started": time.time(),
+    }
+
+
+def test_a_reset_is_not_a_crash_and_does_not_adopt_the_old_process_id(tmp_path):
+    """After a reset the old pid may belong to anything; the job must run again.
+
+    The old attempt is not counted, so a job that then fails once still gets its
+    retry. It resumes from the latest save, in a new directory, and says so.
+    """
+    marker = tmp_path / "failed_once"
+    spec = job(
+        tmp_path,
+        "cut",
+        f"touch {marker}; exit 1",
+        retry_cmd=bash(f"echo resumed from {{checkpoint}} > {tmp_path / 'out'}"),
+        checkpoint_glob="{run_dir}/state_*s.npz",
+    )
+    first_dir = Path(spec["run_dir"])
+    first_dir.mkdir(parents=True)
+    (first_dir / "state_100s.npz").write_text("x")
+    (first_dir / "state_100s.json").write_text("{}")
+    bystander = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        (tmp_path / "plan.json").write_text(json.dumps(plan_with([spec])))
+        (tmp_path / "state.json").write_text(
+            json.dumps({"cut": state_cut_off_by_a_reset(spec, bystander.pid)})
+        )
+        subprocess.run(
+            [sys.executable, str(SUPERVISOR), str(tmp_path / "plan.json")], timeout=60
+        )
+        assert bystander.poll() is None, "an unrelated process must be left alone"
+    finally:
+        bystander.kill()
+    state = json.loads((tmp_path / "state.json").read_text())["cut"]
+    assert state["status"] == "done"
+    assert state["attempts"] == 1, "the interrupted attempt must not be counted"
+    assert len(state["run_dirs"]) == 2
+    assert state["interruptions"][0]["boot_id"] == "another-boot"
+    assert state["resumed_from"] == {
+        state["run_dirs"][1]: str(first_dir / "state_100s.npz")
+    }
+    assert "state_100s.npz" in (tmp_path / "out").read_text()
+    assert not marker.exists(), "the resume must use the retry command, not a fresh run"
+
+
+def test_a_job_cut_off_by_a_reset_still_gets_its_own_retry_after_a_real_crash(tmp_path):
+    marker = tmp_path / "failed_once"
+    script = f"if [ -e {marker} ]; then exit 0; fi; touch {marker}; exit 1"
+    spec = job(tmp_path, "cut", script)
+    (tmp_path / "plan.json").write_text(json.dumps(plan_with([spec])))
+    (tmp_path / "state.json").write_text(
+        json.dumps({"cut": state_cut_off_by_a_reset(spec, pid=2**22 - 3)})
+    )
+    subprocess.run(
+        [sys.executable, str(SUPERVISOR), str(tmp_path / "plan.json")], timeout=60
+    )
+    state = json.loads((tmp_path / "state.json").read_text())["cut"]
+    assert state["status"] == "done"
+    assert state["attempts"] == 2
+    assert state["run_dirs"][-1].endswith("_a3"), "directories are never reused"
+
+
+def test_the_boot_id_of_each_attempt_is_recorded(tmp_path):
+    state = run_supervisor(tmp_path, [job(tmp_path, "ok", "true")])
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    assert state["ok"]["boot_id"] == boot_id

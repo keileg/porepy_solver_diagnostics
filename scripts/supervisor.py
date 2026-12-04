@@ -12,7 +12,11 @@ The plan is a JSON file (see ``make_series_plan.py`` for one). The supervisor
 - records every decision in an alerts file, and its state in a heartbeat file and a
   state file, so that a supervisor started again continues where the last one stopped:
   a job that was running is adopted if its process is still alive, and counted as
-  crashed if not.
+  crashed if not;
+- records the kernel's boot id with each attempt. A job that was running under another
+  boot id was cut off by a reset, not by a fault of its own: it is marked interrupted,
+  its old process id is never adopted (the number may belong to something else now),
+  and it runs again from its latest saved state without counting as an attempt.
 
 Run it through ``resume_supervisor.sh``, which can be run again at any time: a second
 supervisor on the same plan exits at once, since the first holds the lock.
@@ -51,7 +55,13 @@ JOB_DEFAULTS: dict[str, Any] = {
     "checkpoint_glob": None,
 }
 MAX_ATTEMPTS = 2
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 KILL_GRACE_SECONDS = 20.0
+
+
+def current_boot_id() -> str:
+    """The kernel's id of this boot, the same in every container on the machine."""
+    return BOOT_ID_PATH.read_text().strip()
 
 
 def fill(
@@ -184,9 +194,11 @@ class Supervisor:
         return True
 
     def _run_job(self, job: dict[str, Any], state: dict[str, Any]) -> None:
-        if state["status"] == "running" and self._adopt(job, state):
+        if state["status"] == "running" and self._cut_off_by_reset(state):
+            self._mark_interrupted(job, state)
+        elif state["status"] == "running" and self._adopt(job, state):
             return
-        if state["status"] == "running":
+        elif state["status"] == "running":
             self._finish_attempt(job, state, None, "crashed: process gone")
         while state["attempts"] < MAX_ATTEMPTS and state["status"] != "failed":
             if self.stop_requested or not self._wait_until_free(job):
@@ -201,16 +213,44 @@ class Supervisor:
             self._save_state()
             self.alert("ERROR", job["name"], f"failed: {state['reason']}")
 
+    @staticmethod
+    def _cut_off_by_reset(state: dict[str, Any]) -> bool:
+        """Whether the attempt in ``state`` ran under another boot than this one.
+
+        State written before boot ids were recorded has none, and is treated as
+        running under this boot.
+        """
+        recorded = state.get("boot_id")
+        return recorded is not None and recorded != current_boot_id()
+
+    def _mark_interrupted(self, job: dict[str, Any], state: dict[str, Any]) -> None:
+        """Take back the attempt a reset cut off, so that it is not counted."""
+        state["attempts"] = max(0, state["attempts"] - 1)
+        state["exit_codes"].append(None)
+        state["interruptions"] = state.get("interruptions", []) + [
+            {"run_dir": state["run_dirs"][-1], "boot_id": state["boot_id"]}
+        ]
+        state.update(status="pending", reason="interrupted by a reset")
+        self._save_state()
+        self.alert(
+            "WARN",
+            job["name"],
+            f"attempt in {state['run_dirs'][-1]} was cut off by a reset: "
+            "not counted, resuming from the latest save",
+        )
+
     # One attempt -------------------------------------------------------------------
     def _attempt(self, job: dict[str, Any], state: dict[str, Any]) -> str | None:
         """Run the job once. Returns None on success, else the reason for failure."""
         state["attempts"] += 1
         attempt = state["attempts"]
         base = job["run_dir"]
-        run_dir = base if attempt == 1 else f"{base}_a{attempt}"
+        # An interrupted attempt keeps its directory, so directories outnumber attempts.
+        directory_number = len(state["run_dirs"]) + 1
+        run_dir = base if directory_number == 1 else f"{base}_a{directory_number}"
         checkpoint = self._latest_checkpoint(job, state)
         template = job["cmd"]
-        if attempt > 1 and job["retry_cmd"] and checkpoint is not None:
+        if state["run_dirs"] and job["retry_cmd"] and checkpoint is not None:
             template = job["retry_cmd"]
         command = [fill(part, run_dir, checkpoint, self.state) for part in template]
         log_path = Path(fill(job["log"], run_dir, checkpoint))
@@ -226,6 +266,7 @@ class Supervisor:
         )
         state.update(
             status="running",
+            boot_id=current_boot_id(),
             pid=self.child.pid,
             started=time.time(),
             log=str(log_path),
@@ -233,6 +274,8 @@ class Supervisor:
         )
         self._save_state()
         how = "from " + str(checkpoint) if template is job["retry_cmd"] else "fresh"
+        if template is job["retry_cmd"]:
+            state.setdefault("resumed_from", {})[run_dir] = str(checkpoint)
         self.alert(
             "INFO", job["name"], f"attempt {attempt} started ({how}) in {run_dir}"
         )
