@@ -1,0 +1,38 @@
+# Named code states. A run names the state it ran in; every run also records the actual
+# commits and tree ids (provenance), so a state can be checked against its runs.
+#
+# Commits sharing a tree id are one state: the tree id is the content, the commit is
+# only how it got there. A state is usable only if every commit below is pushed.
+# `harness_checked_at` is the harness commit the state was last verified with (the
+# harness cannot name the commit that contains this file).
+
+[coso-dt]
+description = "PorePy develop + solver/well telemetry, Newton fixes, cap, dt-control patch; used by thm-wells and thm-solvers for Coso and the geothermal example"
+harness_checked_at = "73e1a5811d013717713f5aad4460a98ad73794e9"
+harness_tree = "bd98cfd6d4ba9e4d697d637793b04b358ff197d6"
+
+[coso-dt.porepy]
+commit = "dab91fafd102d0ea8de0deea00ef4aa05f76b615"
+tree = "408a564bf4dcd103e7b73f656d90c386e5ce60f1"
+branch = "agent/thm-wells/coso-dt"  # keileg/porepy
+equivalent_commits = ["f24eb4a2f"]  # thm-solvers' branch, same tree
+
+[coso-dt.pp_solvers]
+commit = "053dfef5186f189a4dd12331dca0177d1b3a1910"
+tree = "7cfec475236de7d43a9a295593cb5ccfee6cc7bb"
+
+[coso-dt.case]
+repository = "Coso"
+commit = "2f95e65951f81b1757c6254b7c0b741a5b995655"
+tree = "d5a9a33138a1149824ea29c6ca2d7ce6564c0849"
+
+[coso-dt.environment]
+petscvariables_sha256 = "3e04e64568cf53450dd740fb4b4ba47293d30ae6c4293d8a3da110ac6756e45b"
+threads = "single"
+
+# To be completed by thm-solvers, who holds the commit: its lith-conversion commit
+# belongs to coso-dt's case entry for runscript_4.
+#
+# [campaign-base]
+# porepy commit "bb2a50b83" (geothermal and earlier campaigns; no current run uses it,
+# recorded so older runs keep a name). Not present in the thm-wells container.
