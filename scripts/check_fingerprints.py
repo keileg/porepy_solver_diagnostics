@@ -11,9 +11,12 @@ toml holds the command (``{output}`` stands for the run's output directory and
 With no state given, every state in ``code_states.toml`` is checked.
 
 Fingerprints compare only within one environment: the check stops if the PETSc build
-differs from the one the state was checked with, or if a checkout is not the state's
-(by tree id). ``--record`` writes the reference from the run instead of comparing, for
-a core change that alters a fingerprint on purpose; the commit message then says why.
+or a package version differs from the one the state was checked with, or if a checkout
+is not the state's (by tree id). ``campaign_env.sh`` takes PorePy from
+``POREPY_WORKTREE`` and defaults to a checkout that is not the ``coso-dt`` tree, so
+point it at the ``coso-dt`` checkout; otherwise the check exits 2. ``--record`` writes
+the reference from the run instead of comparing, for a core change that alters a
+fingerprint on purpose; the commit message then says why.
 
 Exit status: 0 all pass, 1 a fingerprint differs, 2 the environment or code state does
 not match.
@@ -35,15 +38,31 @@ from pathlib import Path
 from typing import Any, Iterator
 
 HARNESS = Path(__file__).resolve().parents[1]
-WALL_CLOCK = re.compile(r"(solve_time|_time$|wall|elapsed|duration)")
-GRID_LABEL = re.compile(r"(domain_id|subdomain_ids|interface_id|by_subdomain)")
+WALL_CLOCK = {"solve_time"}
+GRID_LABEL = {"domain_id", "subdomain_ids", "interface_id"}
+KEYED_BY_GRID = "by_subdomain"
+MISSING = object()
+
+
+class FingerprintRunFailed(Exception):
+    """The fingerprint's run did not produce its telemetry."""
 
 
 def leaves(record: Any, path: str = "") -> Iterator[tuple[str, Any]]:
-    """The values of a record by path, without wall-clock times and grid ids."""
+    """The values of a record by path, without wall-clock times and grid ids.
+
+    A ``by_subdomain`` dictionary is keyed by grid ids, which differ between runs. Its
+    entries are compared in the order of the ids, which follows the grids' creation.
+
+    """
     if isinstance(record, dict):
         for key, value in record.items():
-            if not WALL_CLOCK.search(key) and not GRID_LABEL.search(key):
+            if key in WALL_CLOCK or key in GRID_LABEL:
+                continue
+            if key == KEYED_BY_GRID and isinstance(value, dict):
+                ordered = [value[k] for k in sorted(value, key=int)]
+                yield from leaves(ordered, f"{path}/{key}")
+            else:
                 yield from leaves(value, f"{path}/{key}")
     elif isinstance(record, list):
         for index, value in enumerate(record):
@@ -59,8 +78,9 @@ def first_difference(
     for index, (expected, actual) in enumerate(zip(reference, result)):
         left, right = dict(leaves(expected)), dict(leaves(actual))
         for path in sorted(left.keys() | right.keys()):
-            if left.get(path) != right.get(path):
-                return index, path, left.get(path), right.get(path)
+            expected, actual = left.get(path, MISSING), right.get(path, MISSING)
+            if expected != actual:
+                return index, path, show(expected), show(actual)
     if len(reference) != len(result):
         return (
             min(len(reference), len(result)),
@@ -69,6 +89,10 @@ def first_difference(
             len(result),
         )
     return None
+
+
+def show(value: Any) -> Any:
+    return "<missing>" if value is MISSING else value
 
 
 def read_records(path: Path) -> list[dict]:
@@ -84,6 +108,18 @@ def tree_of(repository: Path) -> str | None:
         text=True,
     )
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def package_versions(names: list[str]) -> dict[str, str | None]:
+    from importlib import metadata
+
+    versions: dict[str, str | None] = {"python": sys.version.split()[0]}
+    for name in names:
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            versions[name] = None
+    return versions
 
 
 def petscvariables_sha256() -> str | None:
@@ -102,6 +138,11 @@ def mismatches_with_state(state: dict, checkouts: dict[str, Path]) -> list[str]:
     problems = []
     if petscvariables_sha256() != state["environment"]["petscvariables_sha256"]:
         problems.append("the PETSc build differs from the one the state was checked in")
+    expected = state["environment"].get("packages", {})
+    actual = package_versions([name for name in expected if name != "python"])
+    for name, version in expected.items():
+        if actual.get(name) != version:
+            problems.append(f"{name} is {actual.get(name)}, the state has {version}")
     for name, repository in checkouts.items():
         if name in state and tree_of(repository) != state[name]["tree"]:
             problems.append(f"{name} at {repository} is not the state's tree")
@@ -123,13 +164,19 @@ def run_fingerprint(spec: dict, directory: Path, output: Path) -> Path:
         for part in spec["command"]
     ]
     environment_script = HARNESS / "scripts" / "campaign_env.sh"
-    subprocess.run(
+    finished = subprocess.run(
         [str(environment_script), *command],
         cwd=HARNESS,
-        check=True,
         capture_output=True,
+        text=True,
     )
-    return next(output.glob(spec["telemetry"]))
+    if finished.returncode != 0:
+        raise FingerprintRunFailed(
+            f"command exited {finished.returncode}:\n{finished.stderr[-2000:]}"
+        )
+    for telemetry in output.glob(spec["telemetry"]):
+        return telemetry
+    raise FingerprintRunFailed(f"no file {spec['telemetry']} in {output}")
 
 
 def check_fingerprint(
@@ -137,7 +184,11 @@ def check_fingerprint(
 ) -> bool:
     spec = tomllib.loads((directory / "fingerprint.toml").read_text())
     with tempfile.TemporaryDirectory() as scratch:
-        telemetry = run_fingerprint(spec, directory, Path(scratch) / "run")
+        try:
+            telemetry = run_fingerprint(spec, directory, Path(scratch) / "run")
+        except FingerprintRunFailed as error:
+            print(f"{state_name}/{name}: the run failed: {error}")
+            return False
         result = read_records(telemetry)
     reference_path = directory / "reference.jsonl.gz"
     if record:
