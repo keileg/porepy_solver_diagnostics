@@ -16,6 +16,9 @@ printed per cell (binned to 8 for refined wells), top cell first:
   storage    the storage part of the well energy rows (recovered from the two time
              steps, since A(dt) = S/dt + K at the same iterate) is made 100 times
              stiffer, as if the well energy alone took a 100 times shorter step.
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys

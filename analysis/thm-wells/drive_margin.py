@@ -8,6 +8,9 @@ solve A[R, P] dx = -A[R, T] dT, R all rows but the energy balances, P all unknow
 the temperatures. Printed per well: the change of the well-junction interface Darcy flux
 per K, the converged flux of the first accepted opening step (telemetry), and their
 ratio, the column temperature change that would cancel the drive.
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys

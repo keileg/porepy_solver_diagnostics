@@ -6,6 +6,9 @@ For each system: equilibrate rows then columns (each by its largest entry), then
   right / left singular vectors;
 - well block (rows and columns of wells, junctions and their interfaces): dense SVD,
   condition number, and the composition of its two smallest singular vectors.
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys
