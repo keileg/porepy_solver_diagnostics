@@ -138,7 +138,7 @@ class Variant:
         save_state_every_hours: Also save the state at the first time step reached
             after this much wall-clock time since the last save, so that a reset
             loses at most this much (see :class:`_SaveStateEvery`). Passive: the
-            time steps are unchanged. None saves only at ``save_state_at``.
+            time steps are unchanged. None or 0 saves only at ``save_state_at``.
         restart_from: A ``state_<time>s.npz`` saved by an earlier run's
             ``save_state_at``, to start the main run from at that time, skipping the
             initialisation (see :func:`_resume_time_stepping_at` and
@@ -201,7 +201,7 @@ class Variant:
     initialize_without_wells: bool = False
     state_without_wells: Path | None = None
     save_state_at: list[float] | None = None
-    save_state_every_hours: float | None = None
+    save_state_every_hours: float | None = 1.0
     restart_from: Path | None = None
     freeze_well_upwind_after: int | None = None
     record_well_upwind: bool = False
@@ -2016,13 +2016,16 @@ def _save_state(model, directory: Path, requested_time: float | None) -> Path:
     The ``.json`` has ``requested_time`` only for a save asked for by schedule point.
     Both files are written under other names and then renamed, the ``.json`` last: a
     reset in the middle of a save leaves no file that looks like a complete state, and
-    a resume looks for the ``.json``.
+    a resume looks for the ``.json``. Leftovers of a save that a reset cut short are
+    removed first.
 
     Returns the path of the ``.npz``.
     """
     time_manager = model.time_manager
     stem = directory / f"state_{time_manager.time:.0f}s"
     partial = directory / f"partial_{stem.name}"
+    for leftover in directory.glob("partial_state_*"):
+        leftover.unlink()
     ModelStateStorage(partial.with_suffix(".npz")).save_state(model)
     saved = {
         "time": time_manager.time,
@@ -2082,7 +2085,7 @@ def _stop_criteria(variant: Variant, directory: Path) -> list:
     criteria: list = [
         _SaveStateAt(save_time, directory) for save_time in variant.save_state_at or []
     ]
-    if variant.save_state_every_hours is not None:
+    if variant.save_state_every_hours:
         criteria.append(
             _SaveStateEvery(variant.save_state_every_hours * 3600.0, directory)
         )
@@ -2203,7 +2206,9 @@ def _parse_arguments() -> tuple[Variant, Path]:
     parser.add_argument(
         "--save-state-every-hours",
         type=float,
-        help="Also save the state after this much wall-clock time since the last save.",
+        default=Variant.save_state_every_hours,
+        help="Also save the state after this much wall-clock time since the last save "
+        "(default %(default)s h; 0 saves only at --save-state-at-days).",
     )
     parser.add_argument("--restart-from", type=Path)
     parser.add_argument("--freeze-well-upwind-after", type=int)
