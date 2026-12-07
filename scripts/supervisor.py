@@ -3,7 +3,11 @@
 The plan is a JSON file (see ``make_series_plan.py`` for one). The supervisor
 
 - waits until no other process matching ``wait_for_pattern`` runs, and until enough
-  memory is available, before it starts a job;
+  memory is available, before it starts a job. With ``lease_wrapper`` set (the
+  ``run_leased.sh`` of the host protocol) that waiting is the lease's: every launch,
+  retry and restart goes through the wrapper, under the job's own run name, and a
+  launch it refuses (exit 75) is tried again after ``refusal_poll_seconds`` without
+  counting as an attempt;
 - runs the jobs in order, one at a time, each in its own process group;
 - kills a job whose log has not changed for ``stall_seconds``, or which has run longer
   than ``budget_seconds``;
@@ -12,7 +16,11 @@ The plan is a JSON file (see ``make_series_plan.py`` for one). The supervisor
 - records every decision in an alerts file, and its state in a heartbeat file and a
   state file, so that a supervisor started again continues where the last one stopped:
   a job that was running is adopted if its process is still alive, and counted as
-  crashed if not.
+  crashed if not;
+- records the kernel's boot id with each attempt. A job that was running under another
+  boot id was cut off by a reset, not by a fault of its own: it is marked interrupted,
+  its old process id is never adopted (the number may belong to something else now),
+  and it runs again from its latest saved state without counting as an attempt.
 
 Run it through ``resume_supervisor.sh``, which can be run again at any time: a second
 supervisor on the same plan exits at once, since the first holds the lock.
@@ -39,6 +47,8 @@ DEFAULTS: dict[str, Any] = {
     "min_available_gb": 5.0,
     "memory_wait_seconds": 1800.0,
     "poll_seconds": 30.0,
+    "lease_wrapper": None,
+    "refusal_poll_seconds": 60.0,
 }
 JOB_DEFAULTS: dict[str, Any] = {
     "depends": [],
@@ -49,9 +59,33 @@ JOB_DEFAULTS: dict[str, Any] = {
     "expect_json": None,
     "retry_cmd": None,
     "checkpoint_glob": None,
+    "case": None,
+    "grid_multiplier": None,
+    "expected_peak_gb": None,
 }
 MAX_ATTEMPTS = 2
+REFUSED = "refused by the lease wrapper"
+EXIT_REFUSED = 75
+"""The lease wrapper started nothing: wait and try again (contract, section 2)."""
+EXIT_USAGE = 64
+EXIT_WRAPPER_FAILED = 70
+EXIT_CONFIGURATION = 78
+WRAPPER_CODES = (EXIT_REFUSED, EXIT_USAGE, EXIT_WRAPPER_FAILED, EXIT_CONFIGURATION)
+"""Codes the wrapper keeps for itself; a run exiting with one is reported as 1."""
+MAX_WRAPPER_FAILURES = 3
+REFUSAL_ALERT_SECONDS = (3600.0, 6 * 3600.0)
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 KILL_GRACE_SECONDS = 20.0
+
+
+def current_boot_id() -> str:
+    """The kernel's id of this boot, the same in every container on the machine."""
+    return BOOT_ID_PATH.read_text().strip()
+
+
+def run_name(job_name: str) -> str:
+    """The job's name as a run name: only ``a-z``, ``0-9``, ``-`` and ``_`` remain."""
+    return re.sub(r"[^a-z0-9_-]", "_", job_name.lower())
 
 
 def fill(
@@ -85,6 +119,7 @@ class Supervisor:
     def __init__(self, plan: dict[str, Any], plan_path: Path) -> None:
         self.settings = {**DEFAULTS, **{k: v for k, v in plan.items() if k != "jobs"}}
         self.jobs = [{**JOB_DEFAULTS, **job} for job in plan["jobs"]]
+        self._check_run_names_are_unique()
         folder = plan_path.parent
         self.state_path = folder / "state.json"
         self.heartbeat_path = folder / "heartbeat.json"
@@ -93,6 +128,20 @@ class Supervisor:
         self.state = self._load_state()
         self.stop_requested = False
         self.child: subprocess.Popen | None = None
+
+    def _check_run_names_are_unique(self) -> None:
+        """Jobs must not share a run name: they would share one lease and registry."""
+        if self.settings["lease_wrapper"] is None:
+            return
+        owner: dict[str, str] = {}
+        for job in self.jobs:
+            name = run_name(job["name"])
+            if name in owner:
+                raise ValueError(
+                    f"jobs {owner[name]!r} and {job['name']!r} have the run name "
+                    f"{name!r}: they would share one lease"
+                )
+            owner[name] = job["name"]
 
     # State and records -------------------------------------------------------------
     def _load_state(self) -> dict[str, dict[str, Any]]:
@@ -184,16 +233,26 @@ class Supervisor:
         return True
 
     def _run_job(self, job: dict[str, Any], state: dict[str, Any]) -> None:
-        if state["status"] == "running" and self._adopt(job, state):
+        if state["status"] == "running" and self._cut_off_by_reset(state):
+            self._mark_interrupted(job, state)
+        elif state["status"] == "running" and self._adopt(job, state):
             return
-        if state["status"] == "running":
+        elif state["status"] == "running":
             self._finish_attempt(job, state, None, "crashed: process gone")
         while state["attempts"] < MAX_ATTEMPTS and state["status"] != "failed":
-            if self.stop_requested or not self._wait_until_free(job):
+            if self.stop_requested:
+                return
+            if self.settings["lease_wrapper"] is None and not self._wait_until_free(
+                job
+            ):
                 return
             reason = self._attempt(job, state)
             if reason is None:
                 return
+            if reason == REFUSED:
+                if not self._wait_after_refusal(job, state):
+                    return
+                continue
             if "budget" in reason:
                 break
         if state["status"] != "done":
@@ -201,18 +260,50 @@ class Supervisor:
             self._save_state()
             self.alert("ERROR", job["name"], f"failed: {state['reason']}")
 
+    @staticmethod
+    def _cut_off_by_reset(state: dict[str, Any]) -> bool:
+        """Whether the attempt in ``state`` ran under another boot than this one.
+
+        State written before boot ids were recorded has none, and is treated as
+        running under this boot.
+        """
+        recorded = state.get("boot_id")
+        return recorded is not None and recorded != current_boot_id()
+
+    def _mark_interrupted(self, job: dict[str, Any], state: dict[str, Any]) -> None:
+        """Take back the attempt a reset cut off, so that it is not counted."""
+        state["attempts"] = max(0, state["attempts"] - 1)
+        state["exit_codes"].append(None)
+        state["interruptions"] = state.get("interruptions", []) + [
+            {"run_dir": state["run_dirs"][-1], "boot_id": state["boot_id"]}
+        ]
+        state.update(status="pending", reason="interrupted by a reset")
+        self._save_state()
+        self.alert(
+            "WARN",
+            job["name"],
+            f"attempt in {state['run_dirs'][-1]} was cut off by a reset: "
+            "not counted, resuming from the latest save",
+        )
+
     # One attempt -------------------------------------------------------------------
     def _attempt(self, job: dict[str, Any], state: dict[str, Any]) -> str | None:
         """Run the job once. Returns None on success, else the reason for failure."""
         state["attempts"] += 1
         attempt = state["attempts"]
         base = job["run_dir"]
-        run_dir = base if attempt == 1 else f"{base}_a{attempt}"
+        # An interrupted attempt keeps its directory, so directories outnumber attempts.
+        directory_number = len(state["run_dirs"]) + 1
+        run_dir = base if directory_number == 1 else f"{base}_a{directory_number}"
         checkpoint = self._latest_checkpoint(job, state)
         template = job["cmd"]
-        if attempt > 1 and job["retry_cmd"] and checkpoint is not None:
+        if state["run_dirs"] and job["retry_cmd"] and checkpoint is not None:
             template = job["retry_cmd"]
-        command = [fill(part, run_dir, checkpoint, self.state) for part in template]
+        command = self._leased(
+            job,
+            run_dir,
+            [fill(part, run_dir, checkpoint, self.state) for part in template],
+        )
         log_path = Path(fill(job["log"], run_dir, checkpoint))
         log_path.parent.mkdir(parents=True, exist_ok=True)
         state["run_dirs"].append(run_dir)
@@ -226,6 +317,7 @@ class Supervisor:
         )
         state.update(
             status="running",
+            boot_id=current_boot_id(),
             pid=self.child.pid,
             started=time.time(),
             log=str(log_path),
@@ -233,12 +325,38 @@ class Supervisor:
         )
         self._save_state()
         how = "from " + str(checkpoint) if template is job["retry_cmd"] else "fresh"
+        if template is job["retry_cmd"]:
+            state.setdefault("resumed_from", {})[run_dir] = str(checkpoint)
         self.alert(
             "INFO", job["name"], f"attempt {attempt} started ({how}) in {run_dir}"
         )
         exit_code, reason = self._watch(job, state, self.child.poll, self.child.wait)
         self.child = None
         return self._finish_attempt(job, state, exit_code, reason)
+
+    def _leased(
+        self, job: dict[str, Any], run_dir: str, command: list[str]
+    ) -> list[str]:
+        """The command run through the lease wrapper, if the plan names one.
+
+        The wrapper sets the campaign environment itself, so a leading
+        ``campaign_env.sh`` is dropped. Every attempt of a job has the same run name,
+        so that the wrapper recognises a retry as the continuation of the run.
+        """
+        wrapper = self.settings["lease_wrapper"]
+        if wrapper is None:
+            return command
+        if Path(command[0]).name == "campaign_env.sh":
+            command = command[1:]
+        options = ["--run", run_name(job["name"]), "--data-path", run_dir]
+        for flag, key in (
+            ("--case", "case"),
+            ("--grid-multiplier", "grid_multiplier"),
+            ("--expected-peak-gb", "expected_peak_gb"),
+        ):
+            if job[key] is not None:
+                options += [flag, str(job[key])]
+        return [wrapper, *options, "--", *command]
 
     def _adopt(self, job: dict[str, Any], state: dict[str, Any]) -> bool:
         """Continue to watch a job whose process outlived the previous supervisor."""
@@ -296,6 +414,10 @@ class Supervisor:
     def _finish_attempt(self, job, state, exit_code, reason) -> str | None:
         """Judge an ended attempt. Returns None if the job is done."""
         state["exit_codes"].append(exit_code)
+        if self.settings["lease_wrapper"] is not None and exit_code in WRAPPER_CODES:
+            return self._finish_unstarted(job, state, exit_code)
+        for key in ("refused_since", "refusal_alerts", "wrapper_failures"):
+            state.pop(key, None)
         if reason is None and exit_code not in (0, None):
             reason = f"exit code {exit_code}"
         if reason is None:
@@ -309,6 +431,54 @@ class Supervisor:
         self._save_state()
         self.alert("WARN", job["name"], f"attempt {state['attempts']} ended: {reason}")
         return reason
+
+    def _finish_unstarted(self, job, state, exit_code: int) -> str:
+        """Handle a launch the wrapper did not start; it is not an attempt of the job.
+
+        Refused (75): wait and try again. Usage (64) and configuration (78): trying
+        again cannot help, the job fails. The wrapper's own failure (70) is tried
+        again a few times in a row.
+        """
+        state["attempts"] -= 1
+        run_dir = state["run_dirs"].pop()
+        state.get("resumed_from", {}).pop(run_dir, None)
+        if exit_code == EXIT_REFUSED:
+            state["exit_codes"].pop()
+            state.update(status="pending", reason=REFUSED)
+            self._save_state()
+            return REFUSED
+        failures = state["wrapper_failures"] = state.get("wrapper_failures", 0) + 1
+        if exit_code == EXIT_WRAPPER_FAILED and failures < MAX_WRAPPER_FAILURES:
+            state.update(status="pending", reason="the lease wrapper failed (70)")
+            self._save_state()
+            self.alert("WARN", job["name"], f"{state['reason']}, trying again")
+            return state["reason"]
+        reason = {
+            EXIT_USAGE: "the lease wrapper was called wrongly (64): see the log",
+            EXIT_CONFIGURATION: "the host is not set up for leases (78): tell Eirik",
+            EXIT_WRAPPER_FAILED: f"the lease wrapper failed {failures} times (70)",
+        }[exit_code]
+        state.update(status="failed", reason=reason)
+        self._save_state()
+        return reason
+
+    def _wait_after_refusal(self, job: dict[str, Any], state: dict[str, Any]) -> bool:
+        """Wait before launching again after a refusal. False if asked to stop."""
+        first = "refused_since" not in state
+        since = state.setdefault("refused_since", time.time())
+        waited = time.time() - since
+        announced = state.get("refusal_alerts", 0)
+        if first:
+            self.alert("INFO", job["name"], "launch refused: waiting for the lease")
+        elif announced < len(REFUSAL_ALERT_SECONDS) and (
+            waited >= REFUSAL_ALERT_SECONDS[announced]
+        ):
+            state["refusal_alerts"] = announced + 1
+            self.alert("WARN", job["name"], f"refused for {waited / 3600:.1f} h")
+        self._save_state()
+        self.heartbeat(f"refused: {job['name']}", None)
+        time.sleep(self.settings["refusal_poll_seconds"])
+        return not self.stop_requested
 
     def _unmet_expectation(self, job, state) -> str | None:
         run_dir = Path(state["run_dirs"][-1])
