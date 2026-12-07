@@ -1,0 +1,15 @@
+# Coso runscript_4 with the lithostatic initialisation (Coso a76c4ae, the copy beside this
+# file), cell size multiplier 4, resumed from a save inside an interval (163105 s, the
+# interval ends at the schedule point 165600 s). The first step takes the saved step
+# beyond the cut interval's own half-length, then the run crosses the schedule point and
+# opens the well ramp: 11 steps (55 records) to 1.9224 d. About 4.5 minutes, single thread.
+# A resume that cuts the saved step, or the interval's largest step, differs at once.
+command = [
+  "python", "cases/coso/driver.py", "runscript_4", "{output}",
+  "--script-file", "{fingerprint}/runscript_4.py",
+  "--linear-solver", "thm_factory", "--gmres-restart", "400", "--cap",
+  "--iteration-target", "6", "--cell-size-multiplier", "4.0", "--strain-rate", "1e-6",
+  "--restart-from", "{fingerprint}/state_163105s.npz",
+  "--stop-after-days", "1.9224",
+]
+telemetry = "telemetry_main.jsonl"
