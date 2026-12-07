@@ -177,3 +177,24 @@ def test_the_measured_peak_is_in_gib(host, exchange, monkeypatch):
     go(host, exchange, "r1")
 
     assert lines(exchange)[-1]["measured_peak_gb"] == 1.0
+
+
+def test_a_relative_data_path_is_registered_as_an_absolute_one(
+    host, exchange, tmp_path, monkeypatch
+):
+    """The registry is read from other directories: a relative path would be lost."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "out").mkdir()
+
+    code = launch.main(
+        [
+            "--project", "thm", "--container", "wells", "--run", "r1",
+            "--expected-peak-gb", "1", "--data-path", "out",
+            "--host-directory", str(host.directory),
+            "--exchange-directory", str(exchange),
+            "--", sys.executable, "-c", "pass",
+        ]
+    )  # fmt: skip
+
+    assert code == 0
+    assert lines(exchange)[0]["data_path"] == str(tmp_path / "out")

@@ -40,6 +40,20 @@ def test_project_total_adds_the_containers_and_ignores_a_bad_file(host, tmp_path
     assert disk.project_bytes(host, "thm") == 20
 
 
+def test_the_shared_reference_data_counts_once_in_the_project_total(host, tmp_path):
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "f").write_bytes(b"x" * 10)
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    (reference / "g").write_bytes(b"x" * 7)
+    disk.write_usage(host, "thm", "wells", [root])
+    disk.write_usage(host, "thm", "solvers", [root])
+
+    assert disk.project_bytes(host, "thm", reference) == 27
+    assert disk.project_bytes(host, "thm", tmp_path / "none") == 20
+
+
 @pytest.mark.parametrize(
     "used_gb, expected_gb, resume, warns, refuses",
     [
