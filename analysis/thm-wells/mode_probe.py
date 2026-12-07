@@ -16,6 +16,9 @@ For each of the two systems:
                mass rows balanced (least squares). Reported: its energy-row residual,
                against the storage part alone and against the energy rows' temperature
                entries times 1 K.
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys

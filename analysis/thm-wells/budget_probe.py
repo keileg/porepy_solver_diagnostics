@@ -7,6 +7,9 @@ the unknowns it acts on: the storage part of the well temperature entries (S.dT,
 the two dt), the remaining well temperature entries (K.dT), the well pressure entries
 (dp), and everything else (other). The parts sum to b_i (about 0 below the top cell).
 Also printed: the well pressure and temperature updates. Cells top first.
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys

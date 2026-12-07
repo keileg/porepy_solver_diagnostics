@@ -13,6 +13,16 @@ With 'cond': conditioning of the full scaled system and of the well block.
 
 Row-scaled residual of row i: |b_i| / max_j |A_ij|, the size of the residual relative to
 the terms forming it, in units of the row's unknowns.
+
+Regenerating the systems. The captured systems of three L1 runs (the 15 h dive and the
+two increment-tolerance 1e-5 runs, 100 m and 10 m wells; 2.4 GB) were deleted to save
+disk, only each run's ``dof_map.json`` stays. They are a deterministic function of the
+run's saved opening state (``state_236520000s.npz``, kept): restarting from it with the
+same settings and ``--capture-window 236520000 236574000`` writes the same systems, as the
+restart check of the 15 h dive showed. ``regenerate_systems.py dive|inc-100m|inc-10m``
+does this (about 40 minutes, single thread, about 1 GB of memory) and prints the new run
+directory, which is the ``<run output dir>`` argument of these scripts. It holds the
+telemetry of the restarted run next to the systems.
 """
 
 import json
@@ -31,6 +41,12 @@ from well_records import read_attempts  # noqa: E402
 RUN = Path(sys.argv[1])
 T_OPEN = 236520000.0
 SYSTEMS = RUN / "linear_systems"
+NO_SYSTEMS = (
+    f"No captured systems in {SYSTEMS}. They were deleted to save disk and can be "
+    "regenerated: see the docstring of well_dive.py and regenerate_systems.py."
+)
+if not any(SYSTEMS.glob("system_*.npz")):
+    sys.exit(NO_SYSTEMS)
 DOFS = json.loads((SYSTEMS / "dof_map.json").read_text())
 
 # Grid ids (from the well telemetry): subdomains 12/13 wells, 14/15 junctions;
@@ -75,6 +91,8 @@ ALL_GROUPS = sorted(
 
 
 def load(path):
+    if not Path(path).exists():
+        raise FileNotFoundError(f"{path}: {NO_SYSTEMS}")
     z = np.load(path)
     a = sps.csr_matrix((z["data"], z["indices"], z["indptr"]), shape=tuple(z["shape"]))
     return a, z["rhs"], z["solution"], float(z["time"]), float(z["dt"])

@@ -6,6 +6,9 @@ Per iteration of the attempt: for the fracture and interface groups, each equati
 largest row-scaled residual and the cell holding it (marked * if it is a fracture cell
 holding a junction); and the number of fracture cells whose raw Newton temperature
 update exceeds 50 K, with how many of them are junction cells or their neighbours.
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys

@@ -9,6 +9,9 @@ interface equations (well flux Wq, well enthalpy flux Wh); then the raw Newton
 temperature update per cell [K]; then the sign pattern of the well face fluxes against
 the accepted reference (+ same, - reversed), top face first.
 Numbers are printed as log10 rounded (e.g. -3 = 1e-3; '.' below 1e-8).
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys

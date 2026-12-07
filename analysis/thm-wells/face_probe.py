@@ -10,6 +10,9 @@ flux e. Printed per face, top face (the wellhead) first: the mass flux change f,
 energy flux change e, and e/f, the enthalpy the linearised step carries across the face.
 For comparison, the energy-to-mass ratio of each cell's storage entries is printed per
 cell (enthalpy-like, units as e/f).
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys

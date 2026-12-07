@@ -14,6 +14,9 @@ Printed per system and well:
   (binned to 8 for refined wells, by sum);
   how much of |g| sits on the well's own energy and mass rows.
 Then, between the two dt, which blocks of b and of g changed.
+
+Needs the captured linear systems of the run. If they were deleted, regenerate them
+with regenerate_systems.py (see the module docstring of well_dive.py).
 """
 
 import sys
