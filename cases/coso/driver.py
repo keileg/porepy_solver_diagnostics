@@ -38,6 +38,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -63,7 +64,8 @@ from solver_experiments.linear_solvers import (
     backward_error,
     build_linear_solver,
 )
-from solver_experiments.metrics import collect_metrics
+from solver_experiments.metrics import collect_metrics, provenance
+from solver_experiments.provenance import committed_state, resumed_from_state
 from solver_experiments.well_flow_growth import cap_dt_by_well_flow_growth
 
 logger = logging.getLogger(__name__)
@@ -225,6 +227,7 @@ class RunRecord:
     phases_done: list[str] = field(default_factory=list)
     peak_memory_gb: float | None = None
     stop_rule: str | None = None
+    provenance: dict[str, Any] = field(default_factory=dict)
 
 
 class _MeshOnlyDone(Exception):
@@ -302,6 +305,9 @@ def run(variant: Variant, directory: Path) -> RunRecord:
     """
     tree = _snapshot_coso(directory, variant)
     record = RunRecord(variant=asdict(variant))
+    record.provenance = provenance(
+        _case_state(tree, variant), resumed_from_state(variant.restart_from)
+    )
     if variant.restart_from is not None:
         _resume_time_stepping_at(tree, _restart_point(variant.restart_from))
     if variant.iteration_target is not None:
@@ -350,14 +356,47 @@ def _snapshot_coso(directory: Path, variant: Variant) -> Path:
         shutil.copy(variant.script_file, script)
     elif not script.exists():
         shutil.copy(COSO_REPOSITORY / script.name, tree)
-    _set_runscript_constants(
-        script,
-        {
-            "cell_size_multiplier": variant.cell_size_multiplier,
-            "BOUNDARY_STRAIN_RATE": variant.strain_rate,
-        },
-    )
+    _set_runscript_constants(script, _runscript_constants(variant))
     return tree
+
+
+def _case_state(tree: Path, variant: Variant) -> dict[str, Any] | None:
+    """The Coso state of a run: the pinned commit, and whether its runscript is it.
+
+    The runscript may come from another file, or have constants rewritten, so the
+    record carries its hash as the run used it (the copy in the run's ``coso`` tree).
+    Constants the variant declares (cell size, strain rate) do not make it dirty; any
+    other difference does.
+
+    """
+    name = f"{variant.script}.py"
+    declared = {} if variant.script_file is not None else _declared_runscript(variant)
+    return committed_state(
+        COSO_REPOSITORY, COSO_COMMIT, {name: tree / name}, declared_edits=declared
+    )
+
+
+def _declared_runscript(variant: Variant) -> dict[str, bytes]:
+    """The pinned runscript with the variant's constants set, by file name."""
+    name = f"{variant.script}.py"
+    blob = subprocess.run(
+        ["git", "-C", str(COSO_REPOSITORY), "show", f"{COSO_COMMIT}:{name}"],
+        capture_output=True,
+    )
+    if blob.returncode != 0:
+        return {}
+    with tempfile.TemporaryDirectory() as scratch:
+        script = Path(scratch) / name
+        script.write_bytes(blob.stdout)
+        _set_runscript_constants(script, _runscript_constants(variant))
+        return {name: script.read_bytes()}
+
+
+def _runscript_constants(variant: Variant) -> dict[str, float | None]:
+    return {
+        "cell_size_multiplier": variant.cell_size_multiplier,
+        "BOUNDARY_STRAIN_RATE": variant.strain_rate,
+    }
 
 
 def _set_runscript_constants(script: Path, values: dict[str, float | None]) -> None:
@@ -1596,6 +1635,8 @@ class _Phase:
             linear_solver=self.linear_solver.record.summary(),
             telemetry_path=self.telemetry_path,
             expensive_iterations=15,
+            case_state=_case_state(self.directory / "coso", self.variant),
+            resumed_from=resumed_from_state(self.variant.restart_from),
         )
         path = self.directory / f"metrics_{self.name}.json"
         path.write_text(

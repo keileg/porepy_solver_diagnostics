@@ -258,3 +258,21 @@ def test_wells_are_solved_first_only_before_the_chosen_attempts_first_iteration(
     assert solves == [10.0, 10.0]
     entries = [json.loads(line) for line in log.read_text().splitlines()]
     assert [(e["start"], e["converged"]) for e in entries] == [(9.0, True)] * 2
+
+
+def test_a_runscript_is_dirty_unless_it_is_the_pinned_one_with_declared_constants(
+    driver, tmp_path
+) -> None:
+    """The case state must say when the runscript is not the pinned commit's."""
+    plain = driver.Variant(script="runscript_1")
+    coarser = driver.Variant(script="runscript_1", cell_size_multiplier=2.0)
+    tree = driver._snapshot_coso(tmp_path / "plain", plain)
+    declared_tree = driver._snapshot_coso(tmp_path / "coarser", coarser)
+    edited = driver._snapshot_coso(tmp_path / "edited", plain)
+    script = edited / "runscript_1.py"
+    script.write_text(script.read_text() + "\nNUM_BINS_PER_INTERVAL = 9\n")
+
+    assert not driver._case_state(tree, plain)["dirty"]
+    assert not driver._case_state(declared_tree, coarser)["dirty"]
+    assert driver._case_state(edited, plain)["dirty"]
+    assert driver._case_state(declared_tree, plain)["dirty"]
