@@ -18,6 +18,7 @@ from solver_experiments.provenance import (
     committed_state,
     environment_fingerprint,
     repository_state,
+    resumed_from_state,
 )
 
 REPOSITORY_FIELDS = {"commit", "tree", "dirty", "diff", "diff_truncated"}
@@ -72,10 +73,19 @@ def test_modified_file_is_dirty_and_the_diff_applies(repository: Path):
     assert (repository / "file.txt").read_text() == "two\n"
 
 
-def test_untracked_file_is_dirty(repository: Path):
+def test_untracked_file_is_dirty_and_in_the_diff(repository: Path):
     (repository / "new.txt").write_text("x\n")
+    index_before = (repository / ".git" / "index").read_bytes()
 
-    assert repository_state(repository)["dirty"]
+    state = repository_state(repository)
+
+    assert state["dirty"]
+    assert "+++ b/new.txt" in state["diff"]
+    assert (repository / ".git" / "index").read_bytes() == index_before
+    (repository / "new.txt").unlink()
+    (repository / "patch.diff").write_text(state["diff"])
+    git(repository, "apply", "patch.diff")
+    assert (repository / "new.txt").read_text() == "x\n"
 
 
 def test_long_diff_is_cut_and_marked(repository: Path, monkeypatch):
@@ -113,6 +123,46 @@ def test_committed_state_ignores_the_working_tree(repository: Path):
     assert committed_state(repository, "0" * 40) is None
 
 
+def test_a_file_run_in_place_of_the_pinned_one_makes_the_state_dirty(
+    repository: Path, tmp_path: Path
+):
+    """The runscript a run used may not be the commit's: its hash must say so."""
+    commit = repository_state(repository)["commit"]
+    same = tmp_path / "same.txt"
+    same.write_text("one\n")
+    edited = tmp_path / "edited.txt"
+    edited.write_text("one\ntwo\n")
+
+    clean = committed_state(repository, commit, {"file.txt": same})
+    dirty = committed_state(repository, commit, {"file.txt": edited})
+    unknown = committed_state(repository, commit, {"missing.txt": edited})
+
+    assert not clean["dirty"]
+    assert (
+        clean["files"]["file.txt"]["sha256"]
+        == clean["files"]["file.txt"]["pinned_sha256"]
+    )
+    assert dirty["dirty"]
+    assert "+two" in dirty["diff"]
+    assert (
+        dirty["files"]["file.txt"]["sha256"]
+        != dirty["files"]["file.txt"]["pinned_sha256"]
+    )
+    declared = committed_state(
+        repository, commit, {"file.txt": edited}, {"file.txt": b"one\ntwo\n"}
+    )
+    assert not declared["dirty"]
+    assert unknown["dirty"]
+    assert unknown["files"]["missing.txt"]["pinned_sha256"] is None
+
+
+def test_resumed_from_names_the_state_and_its_run_directory():
+    entry = resumed_from_state(Path("runs/a/state_1s.npz"), time=1.0)
+
+    assert entry == {"state": "runs/a/state_1s.npz", "run_dir": "runs/a", "time": 1.0}
+    assert resumed_from_state(None) is None
+
+
 def test_environment_fingerprint_names_what_reproducibility_depends_on():
     fingerprint = environment_fingerprint()
 
@@ -127,7 +177,9 @@ def test_collect_writes_every_field(repository: Path):
     case = committed_state(repository, "HEAD")
 
     record = collect_provenance(
-        harness=repository, case=case, resumed_from="runs/earlier/state_1s.npz"
+        harness=repository,
+        case=case,
+        resumed_from=resumed_from_state(Path("runs/earlier/state_1s.npz")),
     )
 
     assert set(record) == {
@@ -141,7 +193,7 @@ def test_collect_writes_every_field(repository: Path):
         "boot_id",
     }
     assert record["harness"]["commit"] == case["commit"]
-    assert record["resumed_from"] == "runs/earlier/state_1s.npz"
+    assert record["resumed_from"]["run_dir"] == "runs/earlier"
     repositories = ("porepy", "pp_solvers", "harness", "case")
     assert record["dirty"] == any(record[name]["dirty"] for name in repositories)
 
