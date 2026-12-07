@@ -508,3 +508,14 @@ def test_a_lease_without_a_pid_is_not_taken_over(host: Host):
 
     with pytest.raises(Refused, match="still alive"):
         acquire(host, "thm", "wells", "r1", 1.0)
+
+
+def test_lease_and_usage_files_are_readable_by_other_users(host: Host, tmp_path: Path):
+    """A launcher running as another user must be able to read what we write."""
+    from solver_experiments import disk
+
+    lease = acquire(host, "thm", "wells", "r1", 1.0)
+    disk.write_usage(host, "thm", "wells", [tmp_path])
+
+    assert lease.path.stat().st_mode & 0o777 == 0o644
+    assert disk.usage_file(host, "thm", "wells").stat().st_mode & 0o777 == 0o644
