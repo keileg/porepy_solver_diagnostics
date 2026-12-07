@@ -208,7 +208,11 @@ def test_metrics_provenance_names_code_environment_and_start() -> None:
         telemetry_path=None,
         expensive_iterations=15,
         case_state=case_state,
-        resumed_from="earlier/state_1s.npz",
+        resumed_from={
+            "state": "earlier/state_1s.npz",
+            "run_dir": "earlier",
+            "time": 1.0,
+        },
     )
 
     record = metrics.provenance
@@ -216,5 +220,5 @@ def test_metrics_provenance_names_code_environment_and_start() -> None:
         record
     )
     assert record["case"] == case_state
-    assert record["resumed_from"] == "earlier/state_1s.npz"
+    assert record["resumed_from"]["state"] == "earlier/state_1s.npz"
     assert record["boot_id"]

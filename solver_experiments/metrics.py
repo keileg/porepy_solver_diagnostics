@@ -79,12 +79,12 @@ def collect_metrics(
     telemetry_path: Path | None,
     expensive_iterations: int,
     case_state: dict[str, Any] | None = None,
-    resumed_from: str | None = None,
+    resumed_from: dict[str, Any] | None = None,
 ) -> RunMetrics:
     """Assemble the metrics for one finished run.
 
-    `case_state` is the state of the case's repository and `resumed_from` the saved
-    state the run started from, both recorded in the provenance.
+    `case_state` is the state of the case's repository and `resumed_from` where the run
+    started from, both recorded in the provenance.
 
     `expensive_iterations` is the upper end of the run's own time-step controller range,
     above which an accepted attempt counts as expensive.
@@ -336,13 +336,13 @@ def classification_summary(
 
 
 def provenance(
-    case_state: dict[str, Any] | None = None, resumed_from: str | None = None
+    case_state: dict[str, Any] | None = None, resumed_from: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Record what the numbers depend on besides the case and solver configuration.
 
     Parameters:
         case_state: The state of the case's repository, if the case has one.
-        resumed_from: The saved state the run was resumed from, if any.
+        resumed_from: Where the run was resumed from (``state``, ``run_dir``, ``time``).
 
     Returns:
         The record of :func:`~solver_experiments.provenance.collect_provenance`, with

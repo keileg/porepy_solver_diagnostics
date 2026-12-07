@@ -27,7 +27,7 @@ from .case import (
 )
 from .instrumentation import AssemblyTimers, count_capped_dofs, instrument_assembly
 from .metrics import HARNESS_ROOT, RunMetrics, collect_metrics
-from .provenance import repository_state
+from .provenance import repository_state, resumed_from_state
 from .restart import SaveStateAt, load_saved_state, start_first_step_from
 from .well_flow_growth import cap_dt_by_well_flow_growth
 
@@ -273,6 +273,6 @@ def _as_data(spec: CaseSpec | SolverSpec) -> dict[str, Any]:
     }
 
 
-def _resumed_from(*sources: Path | None) -> str | None:
-    """The first of the saved runs or states a run started from, as text."""
-    return next((str(source) for source in sources if source is not None), None)
+def _resumed_from(*sources: Path | None) -> dict | None:
+    """The first of the saved runs or states a run started from, as a record."""
+    return resumed_from_state(next((s for s in sources if s is not None), None))
