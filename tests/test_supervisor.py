@@ -365,3 +365,26 @@ def test_every_attempt_of_a_job_has_the_same_run_name_and_its_own_data_path(tmp_
     assert first.split()[:2] == second.split()[:2] == ["--run", "my-job_1"]
     assert "--case coso --grid-multiplier 4.0 --expected-peak-gb 9.0 --" in first
     assert first.split()[3] != second.split()[3], "each attempt has its own directory"
+
+
+def test_a_refusal_leaves_no_trace_in_the_job_s_exit_codes(tmp_path):
+    """A day of refusals must not grow the state file by an entry a minute."""
+    state, _ = leased_run(
+        tmp_path, [job(tmp_path, "waits", "exit 0")], codes=[75, 75, 75]
+    )
+    assert state["waits"]["exit_codes"] == [0]
+
+
+def test_two_jobs_with_one_run_name_are_refused_when_the_plan_is_read(tmp_path):
+    jobs = [job(tmp_path, "Slip.A", "echo a"), job(tmp_path, "slip_a", "echo b")]
+    (tmp_path / "plan.json").write_text(
+        json.dumps(plan_with(jobs, lease_wrapper="/bin/true"))
+    )
+    finished = subprocess.run(
+        [sys.executable, str(SUPERVISOR), str(tmp_path / "plan.json")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert finished.returncode != 0
+    assert "share one lease" in finished.stderr

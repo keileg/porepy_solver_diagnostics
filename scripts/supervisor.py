@@ -119,6 +119,7 @@ class Supervisor:
     def __init__(self, plan: dict[str, Any], plan_path: Path) -> None:
         self.settings = {**DEFAULTS, **{k: v for k, v in plan.items() if k != "jobs"}}
         self.jobs = [{**JOB_DEFAULTS, **job} for job in plan["jobs"]]
+        self._check_run_names_are_unique()
         folder = plan_path.parent
         self.state_path = folder / "state.json"
         self.heartbeat_path = folder / "heartbeat.json"
@@ -127,6 +128,20 @@ class Supervisor:
         self.state = self._load_state()
         self.stop_requested = False
         self.child: subprocess.Popen | None = None
+
+    def _check_run_names_are_unique(self) -> None:
+        """Jobs must not share a run name: they would share one lease and registry."""
+        if self.settings["lease_wrapper"] is None:
+            return
+        owner: dict[str, str] = {}
+        for job in self.jobs:
+            name = run_name(job["name"])
+            if name in owner:
+                raise ValueError(
+                    f"jobs {owner[name]!r} and {job['name']!r} have the run name "
+                    f"{name!r}: they would share one lease"
+                )
+            owner[name] = job["name"]
 
     # State and records -------------------------------------------------------------
     def _load_state(self) -> dict[str, dict[str, Any]]:
@@ -428,6 +443,7 @@ class Supervisor:
         run_dir = state["run_dirs"].pop()
         state.get("resumed_from", {}).pop(run_dir, None)
         if exit_code == EXIT_REFUSED:
+            state["exit_codes"].pop()
             state.update(status="pending", reason=REFUSED)
             self._save_state()
             return REFUSED
