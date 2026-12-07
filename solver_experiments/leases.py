@@ -11,12 +11,18 @@ so that another project may copy the one file.
 
 from __future__ import annotations
 
+import argparse
+import ctypes
 import fcntl
 import json
 import logging
 import os
 import re
+import signal
+import subprocess
+import sys
 import tempfile
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -331,3 +337,161 @@ def _check_memory(
             f"host: {available:.1f} GB available, below the run's {memory_gb:.1f} GB "
             f"and the margin {AVAILABLE_MARGIN_GB:.1f} GB"
         )
+
+
+PR_SET_PDEATHSIG = 1
+EXIT_FAILURE = 1
+EXIT_WRAPPER_FAILED = 70
+RESERVED_EXIT_CODES = (
+    EXIT_USAGE,
+    EXIT_WRAPPER_FAILED,
+    EXIT_REFUSED,
+    EXIT_CONFIGURATION,
+)
+"""Codes the wrapper uses itself; a run that exits with one is reported as 1."""
+FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+def die_with_parent() -> None:
+    """In the child, before ``exec``: be killed when the wrapper process dies.
+
+    This ties a run to its lease. A wrapper killed by its PID, which no heartbeat
+    survives, takes its run with it, so no run goes on without a lease.
+
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
+
+
+def exit_code_of(returncode: int) -> int:
+    """The wrapper's exit code for a child's return code.
+
+    A child killed by a signal gives ``128 + signal``, as a shell reports it; a code the
+    wrapper uses itself is reported as 1, so that 75 always means refused.
+
+    """
+    if returncode < 0:
+        return 128 - returncode
+    return EXIT_FAILURE if returncode in RESERVED_EXIT_CODES else returncode
+
+
+def run_with_lease(
+    host: Host,
+    project: str,
+    container: str,
+    run: str,
+    memory_gb: float,
+    command: list[str],
+    extra: dict[str, Any] | None = None,
+    heartbeat_seconds: float = HEARTBEAT_SECONDS,
+) -> tuple[int, int]:
+    """Take a lease, run ``command`` under it and release the lease however it ends.
+
+    The heartbeat does not depend on what the run writes. SIGTERM, SIGINT and SIGHUP to
+    the wrapper are passed to the run; the run dies with the wrapper (see
+    :func:`die_with_parent`).
+
+    Parameters:
+        host, project, container, run, memory_gb, extra: As for :func:`acquire`.
+        command: The program and its arguments.
+        heartbeat_seconds: The interval of the heartbeat.
+
+    Returns:
+        The wrapper's exit code (see :func:`exit_code_of`) and the child's own return
+        code.
+
+    Raises:
+        UsageError, ConfigurationError, Refused: From :func:`acquire`; nothing started.
+
+    """
+    lease = acquire(host, project, container, run, memory_gb, extra)
+    stop = threading.Event()
+    heart = threading.Thread(
+        target=_keep_beating, args=(lease, stop, heartbeat_seconds), daemon=True
+    )
+    previous = {}
+    try:
+        child = subprocess.Popen(command, preexec_fn=die_with_parent)
+        for number in FORWARDED_SIGNALS:
+            previous[number] = signal.signal(
+                number, lambda received, _frame: child.send_signal(received)
+            )
+        heart.start()
+        returncode = child.wait()
+    finally:
+        stop.set()
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        lease.release()
+    return exit_code_of(returncode), returncode
+
+
+def _keep_beating(lease: Lease, stop: threading.Event, interval: float) -> None:
+    while not stop.wait(interval):
+        try:
+            lease.heartbeat()
+        except OSError as error:
+            logger.warning("heartbeat of %s failed: %s", lease.path.name, error)
+
+
+def main(arguments: list[str]) -> int:
+    """Command line: ``run`` the command given after ``--`` under a lease."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("action", choices=["run"])
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--container", required=True)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--expected-peak-gb", type=float)
+    parser.add_argument("--case")
+    parser.add_argument("--grid-multiplier", type=float)
+    parser.add_argument(
+        "--wrapper", help="program that runs the command, e.g. campaign_env.sh"
+    )
+    parser.add_argument("--host-directory", type=Path)
+    split = arguments.index("--") if "--" in arguments else len(arguments)
+    options = parser.parse_args(arguments[:split])
+    command = arguments[split + 1 :]
+    host = Host() if options.host_directory is None else Host(options.host_directory)
+    try:
+        if not command:
+            raise UsageError("no command given after --")
+        if options.expected_peak_gb is None:
+            raise UsageError("give --expected-peak-gb")
+        extra = {
+            key: value
+            for key, value in (
+                ("case", options.case),
+                ("grid_multiplier", options.grid_multiplier),
+                ("pid", os.getpid()),
+                ("started", format_time(host.now())),
+            )
+            if value is not None
+        }
+        wrapped = ([options.wrapper] if options.wrapper else []) + command
+        code, _ = run_with_lease(
+            host,
+            options.project,
+            options.container,
+            options.run,
+            options.expected_peak_gb,
+            wrapped,
+            extra,
+        )
+        return code
+    except Refused as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return EXIT_REFUSED
+    except UsageError as error:
+        print(f"usage: {error}", file=sys.stderr)
+        return EXIT_USAGE
+    except ConfigurationError as error:
+        print(f"configuration: {error}", file=sys.stderr)
+        return EXIT_CONFIGURATION
+    except OSError as error:
+        print(f"wrapper failed: {error}", file=sys.stderr)
+        return EXIT_WRAPPER_FAILED
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

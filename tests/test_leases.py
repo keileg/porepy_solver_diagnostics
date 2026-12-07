@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
+import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -282,3 +286,240 @@ def test_temporary_files_are_not_leases(host: Host):
     (host.leases / ".thm.wells.partial.tmp").write_text("junk")
 
     assert leases.lease_files(host) == [lease.path]
+
+
+# The run command: real processes, the real clock, the real /proc.
+
+SCRIPT = Path(leases.__file__)
+
+
+@pytest.fixture
+def live_host(host: Host) -> Host:
+    """The same host directory with the real clock, boot id and available memory."""
+    return Host(host.directory)
+
+
+def lease_names(host: Host) -> list[str]:
+    return [path.name for path in leases.lease_files(host)]
+
+
+def wrapper(host: Host, *arguments: str, **options) -> subprocess.Popen:
+    return subprocess.Popen(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "run",
+            "--project=thm",
+            "--container=wells",
+            f"--host-directory={host.directory}",
+            *arguments,
+        ],
+        **options,
+    )
+
+
+def has_ended(pid: int) -> bool:
+    """Whether the process is gone or a zombie that nobody has collected yet."""
+    try:
+        status = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return True
+    return status.rsplit(")", 1)[1].split()[0] == "Z"
+
+
+def wait_for(condition, seconds: float = 10.0) -> None:
+    deadline = time.time() + seconds
+    while not condition():
+        assert time.time() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def test_the_run_holds_a_lease_and_passes_its_status_through(live_host: Host):
+    code, child_code = leases.run_with_lease(
+        live_host,
+        "thm",
+        "wells",
+        "r",
+        0.5,
+        [sys.executable, "-c", f"import sys; sys.exit({3})"],
+    )
+
+    assert (code, child_code) == (3, 3)
+    assert lease_names(live_host) == []
+
+
+def test_the_lease_exists_while_the_run_goes(live_host: Host, tmp_path: Path):
+    marker = tmp_path / "marker"
+    process = wrapper(
+        live_host,
+        "--run=r",
+        "--expected-peak-gb=0.5",
+        "--",
+        "sh",
+        "-c",
+        f"touch {marker}; sleep 5",
+    )
+    wait_for(marker.exists)
+
+    assert lease_names(live_host) == ["thm.wells.r.json"]
+    process.terminate()
+    process.wait(timeout=10)
+    assert lease_names(live_host) == []
+
+
+@pytest.mark.parametrize(
+    "child_code, wrapper_code", [(0, 0), (1, 1), (7, 7), (75, 1), (64, 1), (78, 1)]
+)
+def test_reserved_exit_codes_of_the_run_are_reported_as_one(
+    live_host: Host, child_code: int, wrapper_code: int
+):
+    code, own = leases.run_with_lease(
+        live_host, "thm", "wells", "r", 0.5, ["sh", "-c", f"exit {child_code}"]
+    )
+
+    assert (code, own) == (wrapper_code, child_code)
+
+
+def test_a_run_killed_by_a_signal_gives_128_plus_the_signal(live_host: Host):
+    code, _ = leases.run_with_lease(
+        live_host, "thm", "wells", "r", 0.5, ["sh", "-c", "kill -9 $$"]
+    )
+
+    assert code == 128 + 9
+
+
+def test_the_heartbeat_goes_on_while_the_run_writes_nothing(live_host: Host):
+    beats = set()
+    done = threading.Event()
+
+    def watch() -> None:
+        while not done.is_set():
+            for path in leases.lease_files(live_host):
+                lease = leases.read_lease(path)
+                if lease is not None:
+                    beats.add(lease["heartbeat"])
+            time.sleep(0.1)
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    leases.run_with_lease(
+        live_host,
+        "thm",
+        "wells",
+        "r",
+        0.5,
+        ["sleep", "3.5"],
+        heartbeat_seconds=0.5,
+    )
+    done.set()
+    watcher.join()
+
+    assert len(beats) >= 3
+
+
+def test_sigterm_to_the_wrapper_reaches_the_run_and_frees_the_lease(
+    live_host: Host, tmp_path: Path
+):
+    marker, note = tmp_path / "marker", tmp_path / "note"
+    process = wrapper(
+        live_host,
+        "--run=r",
+        "--expected-peak-gb=0.5",
+        "--",
+        "sh",
+        "-c",
+        f"trap 'echo got > {note}; exit 5' TERM; touch {marker}; "
+        "while true; do sleep 0.1; done",
+    )
+    wait_for(marker.exists)
+
+    process.send_signal(signal.SIGTERM)
+
+    assert process.wait(timeout=10) == 5
+    assert note.read_text().strip() == "got"
+    assert lease_names(live_host) == []
+
+
+def test_a_run_dies_with_its_wrapper_and_the_lease_is_left_to_expire(
+    live_host: Host, tmp_path: Path
+):
+    pid_file = tmp_path / "pid"
+    process = wrapper(
+        live_host,
+        "--run=r",
+        "--expected-peak-gb=0.5",
+        "--",
+        "sh",
+        "-c",
+        f"echo $$ > {pid_file}; exec sleep 60",
+    )
+    wait_for(lambda: pid_file.exists() and pid_file.read_text().strip())
+    child = int(pid_file.read_text())
+
+    process.kill()
+    process.wait()
+
+    wait_for(lambda: has_ended(child))
+    assert lease_names(live_host) == ["thm.wells.r.json"]
+
+
+def test_a_run_that_cannot_start_leaves_no_lease(live_host: Host):
+    process = wrapper(
+        live_host,
+        "--run=r",
+        "--expected-peak-gb=0.5",
+        "--",
+        "/nonexistent/program",
+        stderr=subprocess.PIPE,
+    )
+
+    assert process.wait(timeout=10) == leases.EXIT_WRAPPER_FAILED
+    assert lease_names(live_host) == []
+
+
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [
+        (["--run=r", "--expected-peak-gb=0.5"], leases.EXIT_USAGE),
+        (["--run=r", "--", "true"], leases.EXIT_USAGE),
+        (["--run=R", "--expected-peak-gb=0.5", "--", "true"], leases.EXIT_USAGE),
+        (["--run=r", "--expected-peak-gb=99", "--", "true"], leases.EXIT_REFUSED),
+    ],
+)
+def test_the_command_line_maps_failures_to_exit_codes(
+    live_host: Host, arguments, expected
+):
+    process = wrapper(live_host, *arguments, stderr=subprocess.PIPE)
+
+    assert process.wait(timeout=10) == expected
+    assert process.stderr.read()
+
+
+def test_a_host_without_limits_is_a_configuration_exit(tmp_path: Path):
+    (tmp_path / "empty").mkdir()
+    process = wrapper(
+        Host(tmp_path / "empty"),
+        "--run=r",
+        "--expected-peak-gb=0.5",
+        "--",
+        "true",
+        stderr=subprocess.PIPE,
+    )
+
+    assert process.wait(timeout=10) == leases.EXIT_CONFIGURATION
+
+
+def test_a_refused_launch_starts_nothing(live_host: Host, tmp_path: Path):
+    marker = tmp_path / "ran"
+    process = wrapper(
+        live_host,
+        "--run=r",
+        "--expected-peak-gb=99",
+        "--",
+        "touch",
+        str(marker),
+        stderr=subprocess.PIPE,
+    )
+
+    assert process.wait(timeout=10) == leases.EXIT_REFUSED
+    assert not marker.exists()
