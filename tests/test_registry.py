@@ -31,9 +31,11 @@ def test_the_latest_line_of_a_run_is_its_state(tmp_path: Path):
     events = [event("a", "running"), event("b", "running"), event("a", "failed")]
 
     assert registry.latest_by_run(events)["a"]["status"] == "failed"
-    assert registry.is_registered(events, "b")
-    assert not registry.is_registered(events + [event("b", "deleted")], "b")
-    assert not registry.is_registered(events, "never-launched")
+    assert not registry.is_resumable(events, "b")
+    assert registry.is_resumable(events, "a")
+    assert not registry.is_resumable(events + [event("a", "done")], "a")
+    assert registry.is_resumable([event("c", "interrupted")], "c")
+    assert not registry.is_resumable(events, "never-launched")
 
 
 def test_expectations_come_from_the_same_case_and_grid_only():
@@ -49,6 +51,13 @@ def test_expectations_come_from_the_same_case_and_grid_only():
     assert registry.measured_peak_gb(events, "rs1", 1.0) == 4.0
     assert registry.expected_disk_bytes(events, "rs1", 1.0) == 9
     assert registry.measured_peak_gb(events, "coso", 1.0) is None
+
+
+def test_unlabelled_runs_have_no_expectations():
+    events = [event("a", measured_peak_gb=3.0, disk_bytes=5)]
+
+    assert registry.measured_peak_gb(events, None, None) is None
+    assert registry.expected_disk_bytes(events, None, None) is None
 
 
 def test_a_run_left_running_by_another_boot_is_marked_interrupted(tmp_path: Path):

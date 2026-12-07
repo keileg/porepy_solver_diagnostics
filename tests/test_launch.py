@@ -96,18 +96,20 @@ def test_a_full_disk_refuses_a_new_run_but_lets_a_resume_through(
 ):
     root = tmp_path / "results"
     root.mkdir()
-    go(host, exchange, "r1", roots=[root])
+    go(host, exchange, "r1", "raise SystemExit(3)", roots=[root])
+    go(host, exchange, "r3", roots=[root])
     (host.directory / "usage" / "thm.other.json").write_text(
         json.dumps({"total_bytes": 100 * GB})
     )
 
     with pytest.raises(Refused, match="results use"):
         go(host, exchange, "r2", roots=[root])
+    with pytest.raises(Refused, match="results use"):
+        go(host, exchange, "r3", roots=[root])
     code = go(host, exchange, "r1", roots=[root])
 
     assert code == 0
     assert [e["run"] for e in lines(exchange)].count("r2") == 0
-    assert [e["run"] for e in lines(exchange)].count("r1") == 4
 
 
 def test_the_expected_output_of_the_case_can_refuse_a_run(host, exchange, tmp_path):
@@ -155,3 +157,23 @@ def test_a_lease_held_by_this_container_keeps_its_run_running(host, exchange):
     go(host, exchange, "r1")
 
     assert registry.latest_by_run(lines(exchange))["alive"]["status"] == "running"
+
+
+def test_a_run_without_a_case_does_not_borrow_expectations(host, exchange):
+    go(host, exchange, "r1", case=None, grid_multiplier=None)
+
+    with pytest.raises(UsageError, match="expected-peak-gb"):
+        go(host, exchange, "r2", case=None, grid_multiplier=None, expected_peak_gb=None)
+
+
+def test_the_measured_peak_is_in_gib(host, exchange, monkeypatch):
+    import resource
+
+    class Usage:
+        ru_maxrss = 1024**2
+
+    monkeypatch.setattr(resource, "getrusage", lambda _who: Usage)
+
+    go(host, exchange, "r1")
+
+    assert lines(exchange)[-1]["measured_peak_gb"] == 1.0

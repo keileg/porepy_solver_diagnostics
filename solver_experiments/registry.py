@@ -63,16 +63,27 @@ def latest_by_run(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {event["run"]: event for event in events if "run" in event}
 
 
-def is_registered(events: list[dict[str, Any]], run: str) -> bool:
-    """Whether ``run`` has been launched, and its data not marked deleted."""
+def is_resumable(events: list[dict[str, Any]], run: str) -> bool:
+    """Whether the latest line of ``run`` says it stopped before it finished.
+
+    A launch under such a name continues the run, so its output is already counted.
+    A finished run launched again under its name is a new run.
+
+    """
     latest = latest_by_run(events).get(run)
-    return latest is not None and latest.get("status") != "deleted"
+    return latest is not None and latest.get("status") in (INTERRUPTED, "failed")
 
 
 def measured_peak_gb(
     events: list[dict[str, Any]], case: str | None, grid_multiplier: float | None
 ) -> float | None:
-    """The largest measured peak of finished runs of this case and grid, or None."""
+    """The largest measured peak of runs of this case and grid, or None.
+
+    An unlabelled run (no case) has no peers to measure against.
+
+    """
+    if case is None:
+        return None
     peaks = [
         event["measured_peak_gb"]
         for event in events
@@ -86,7 +97,9 @@ def measured_peak_gb(
 def expected_disk_bytes(
     events: list[dict[str, Any]], case: str | None, grid_multiplier: float | None
 ) -> int | None:
-    """The largest output of finished runs of this case and grid, or None."""
+    """The largest output of runs of this case and grid, or None if unlabelled."""
+    if case is None:
+        return None
     sizes = [
         event["disk_bytes"]
         for event in events

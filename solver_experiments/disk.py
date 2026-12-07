@@ -22,7 +22,6 @@ from solver_experiments.leases import (
 )
 
 WARNING_FRACTION = 0.8
-STALE_SECONDS = 24 * 3600
 GB = 1024**3
 
 

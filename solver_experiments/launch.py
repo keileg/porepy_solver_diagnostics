@@ -90,13 +90,16 @@ def launch(
 
     """
     leases.check_name("run", run)
-    events = registry.read_all_events(exchange)
     registry.mark_interrupted(
         exchange,
         container,
         host.boot_id(),
         live_runs(host, container),
         format_time(host.now()),
+    )
+    events = registry.read_all_events(exchange)
+    resume = registry.is_resumable(
+        registry.read_events(registry.registry_file(exchange, container)), run
     )
     if expected_peak_gb is None:
         expected_peak_gb = registry.measured_peak_gb(events, case, grid_multiplier)
@@ -105,7 +108,7 @@ def launch(
             "no measured peak for this case and grid: give --expected-peak-gb"
         )
     warning = check_disk(
-        host, project, container, run, events, case, grid_multiplier, roots
+        host, project, container, resume, events, case, grid_multiplier, roots
     )
 
     def record_start() -> None:
@@ -142,7 +145,7 @@ def launch(
 
 
 def check_disk(
-    host, project, container, run, events, case, grid_multiplier, roots
+    host, project, container, resume, events, case, grid_multiplier, roots
 ) -> str | None:
     """Refuse or warn according to the disk budget; return the warning, if any."""
     if not roots:
@@ -152,7 +155,7 @@ def check_disk(
         disk.project_bytes(host, project),
         leases.read_limits(host, project)["disk_gb"],
         registry.expected_disk_bytes(events, case, grid_multiplier),
-        resume=registry.is_registered(events, run),
+        resume=resume,
     )
     if verdict.refuse:
         raise Refused(verdict.refuse)
@@ -180,7 +183,7 @@ def record_end(
             "status": status_of(child_code),
             "exit_code": child_code,
             "measured_peak_gb": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-            / 1e6,
+            / 1024**2,
             "wall_seconds": (ended - launched).total_seconds(),
             "disk_bytes": None if data_path is None else disk.tree_bytes(data_path),
             "resumed_from": run_resumed_from(data_path),
