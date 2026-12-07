@@ -280,3 +280,88 @@ def test_the_boot_id_of_each_attempt_is_recorded(tmp_path):
     state = run_supervisor(tmp_path, [job(tmp_path, "ok", "true")])
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     assert state["ok"]["boot_id"] == boot_id
+
+
+FAKE_WRAPPER = """#!/usr/bin/env bash
+# Stands in for run_leased.sh: records its call, exits with the next code of CODES if
+# any is left (a refusal, say), else runs the command after "--".
+echo "$@" >> {calls}
+n=$(wc -l < {calls})
+code=$(sed -n "${{n}}p" {codes} 2>/dev/null)
+if [ -n "$code" ]; then exit "$code"; fi
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+"""
+
+
+def leased_run(
+    tmp_path: Path, jobs: list[dict], codes: list[int]
+) -> tuple[dict, list[str]]:
+    """Run ``jobs`` through a fake wrapper answering its nth call with ``codes[n]``."""
+    calls, code_file = tmp_path / "calls", tmp_path / "codes"
+    code_file.write_text("".join(f"{code}\n" for code in codes))
+    wrapper = tmp_path / "run_leased.sh"
+    wrapper.write_text(FAKE_WRAPPER.format(calls=calls, codes=code_file))
+    wrapper.chmod(0o755)
+    state = run_supervisor(
+        tmp_path, jobs, lease_wrapper=str(wrapper), refusal_poll_seconds=0.1
+    )
+    return state, calls.read_text().splitlines() if calls.exists() else []
+
+
+def test_a_refused_launch_waits_and_is_not_an_attempt(tmp_path):
+    """Refusals (75) must not use up the attempts, or a busy host would fail a job."""
+    state, calls = leased_run(
+        tmp_path, [job(tmp_path, "waits", "echo fine")], codes=[75, 75, 75]
+    )
+    assert state["waits"]["status"] == "done"
+    assert state["waits"]["attempts"] == 1
+    assert len(calls) == 4
+    assert len(state["waits"]["run_dirs"]) == 1
+
+
+@pytest.mark.parametrize("code, calls_made", [(64, 1), (78, 1)])
+def test_a_call_the_host_cannot_accept_fails_the_job_without_a_retry(
+    tmp_path, code, calls_made
+):
+    state, calls = leased_run(
+        tmp_path, [job(tmp_path, "stuck", "echo fine")], codes=[code, code]
+    )
+    assert state["stuck"]["status"] == "failed"
+    assert state["stuck"]["attempts"] == 0
+    assert len(calls) == calls_made
+
+
+def test_the_wrapper_failing_now_and_then_is_tried_again(tmp_path):
+    state, calls = leased_run(
+        tmp_path, [job(tmp_path, "flaky", "echo fine")], codes=[70, 70]
+    )
+    assert state["flaky"]["status"] == "done"
+    assert state["flaky"]["attempts"] == 1
+    assert len(calls) == 3
+
+
+def test_a_wrapper_that_keeps_failing_fails_the_job(tmp_path):
+    state, calls = leased_run(
+        tmp_path, [job(tmp_path, "broken", "echo fine")], codes=[70, 70, 70, 70]
+    )
+    assert state["broken"]["status"] == "failed"
+    assert len(calls) == 3
+
+
+def test_every_attempt_of_a_job_has_the_same_run_name_and_its_own_data_path(tmp_path):
+    """A retry must be taken for the continuation of the run, not for a new run."""
+    marker = tmp_path / "crashed_once"
+    script = f"[ -e {marker} ] && exit 0; touch {marker}; exit 3"
+    options = {"case": "coso", "grid_multiplier": 4.0, "expected_peak_gb": 9.0}
+    state, calls = leased_run(
+        tmp_path,
+        [job(tmp_path, "My-Job.1", script, **options)],
+        codes=[],
+    )
+    assert state["My-Job.1"]["status"] == "done"
+    first, second = calls
+    assert first.split()[:2] == second.split()[:2] == ["--run", "my-job_1"]
+    assert "--case coso --grid-multiplier 4.0 --expected-peak-gb 9.0 --" in first
+    assert first.split()[3] != second.split()[3], "each attempt has its own directory"
