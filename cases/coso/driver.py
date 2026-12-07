@@ -987,16 +987,23 @@ def _resume_time_stepping_at(tree: Path, restart: dict[str, Any]) -> None:
         cut = schedule[first:]
         if cut_length is not None:
             cut = np.concatenate([[restart["time"]], cut[1:]])
+        divisor = kwargs.get("dt_max_divisor", 2.0)
+        dt_start = restart["dt"]
+        if cut_length is not None:
+            # The builder validates against the cut interval's own, smaller dt_max.
+            dt_start = min(dt_start, (cut[1] - cut[0]) / divisor)
         time_stepper, initialization_stepper = build(
             cut,
             *args,
             is_transition=None if is_transition is None else is_transition[first:],
             interval_names=None if interval_names is None else interval_names[first:],
-            **{**kwargs, "dt_start_first": restart["dt"]},
+            **{**kwargs, "dt_start_first": dt_start},
         )
         if cut_length is not None:
             first_interval = time_stepper.time_manager.schedule.intervals[0]
-            first_interval.dt_max = cut_length / kwargs.get("dt_max_divisor", 2.0)
+            first_interval.dt_start = restart["dt"]
+            first_interval.dt_max = cut_length / divisor
+            time_stepper.time_manager.dt = restart["dt"]
         time_stepper.time_manager.time_index = restart["time_index"]
         return time_stepper, initialization_stepper
 

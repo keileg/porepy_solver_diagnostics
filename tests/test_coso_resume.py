@@ -82,10 +82,17 @@ def stand_in_time_stepping(tmp_path, monkeypatch):
         "def time_steppers_coso(schedule, *args, dt_start_first=None,"
         " dt_max_divisor=2.0, **kwargs):\n"
         "    lengths = schedule[1:] - schedule[:-1]\n"
-        "    intervals = [SimpleNamespace(t_start=s, dt_max=l / dt_max_divisor)\n"
+        "    intervals = [SimpleNamespace(t_start=s, dt_max=l / dt_max_divisor,\n"
+        "                                 dt_start=l / dt_max_divisor)\n"
         "                 for s, l in zip(schedule[:-1], lengths)]\n"
+        "    if dt_start_first is not None:\n"
+        "        intervals[0].dt_start = dt_start_first\n"
+        "    if intervals[0].dt_start > intervals[0].dt_max:\n"
+        "        raise ValueError('initial step above the interval maximum')\n"
         "    manager = SimpleNamespace(schedule=SimpleNamespace(intervals=intervals),\n"
-        "                              time_index=0)\n"
+        "                              time_index=0,\n"
+        "                              dt=min(intervals[0].dt_start,\n"
+        "                                     intervals[0].dt_max))\n"
         "    return SimpleNamespace(time_manager=manager), None\n"
     )
     monkeypatch.delitem(sys.modules, "time_stepping", raising=False)
@@ -106,6 +113,19 @@ def test_resuming_inside_an_interval_keeps_that_interval_s_largest_step(
     assert intervals[0].dt_max == 100.0, "half of the whole interval, not of the rest"
     assert intervals[1].dt_max == 200.0
     assert stepper.time_manager.time_index == 9
+
+
+def test_the_saved_step_may_exceed_half_of_the_rest_of_the_cut_interval(
+    driver, stand_in_time_stepping
+):
+    """The step before the save was bounded by the whole interval, not by its rest."""
+    driver._resume_time_stepping_at(
+        stand_in_time_stepping, {"time": 150.0, "dt": 90.0, "time_index": 9}
+    )
+    stepper, _ = sys.modules["time_stepping"].time_steppers_coso(SCHEDULE)
+    first = stepper.time_manager.schedule.intervals[0]
+    assert (first.dt_start, first.dt_max) == (90.0, 100.0)
+    assert stepper.time_manager.dt == 90.0, "the stepper clips it at construction"
 
 
 def test_resuming_at_a_schedule_point_does_not_change_the_schedule(
