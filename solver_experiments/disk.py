@@ -23,6 +23,8 @@ from solver_experiments.leases import (
 
 WARNING_FRACTION = 0.8
 GB = 1024**3
+SHARED_REFERENCE = Path("/shared/reference")
+"""Reference data the containers of a project share; one copy, counted once."""
 
 
 def read_roots(path: Path) -> list[Path]:
@@ -71,9 +73,12 @@ def write_usage(host: Host, project: str, container: str, roots: list[Path]) -> 
     return total
 
 
-def project_bytes(host: Host, project: str) -> int:
-    """The sum of the project's usage files, stale ones included."""
-    total = 0
+def project_bytes(
+    host: Host, project: str, shared_reference: Path = SHARED_REFERENCE
+) -> int:
+    """The sum of the project's usage files, stale ones included, and the shared
+    reference data (0 if there is none)."""
+    total = tree_bytes(shared_reference)
     for path in (host.directory / "usage").glob(f"{project}.*.json"):
         try:
             total += int(json.loads(path.read_text())["total_bytes"])
