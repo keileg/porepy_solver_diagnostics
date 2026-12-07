@@ -213,3 +213,22 @@ def test_a_finished_save_leaves_only_the_state_and_its_json(
         "state_50s.json",
         "state_50s.npz",
     ]
+
+
+@pytest.mark.parametrize(
+    "hours, saves_by_wall_clock",
+    [("default", True), (0, False), (None, False), (0.5, True)],
+)
+def test_the_rolling_save_is_on_by_default_and_can_be_turned_off(
+    driver, tmp_path, hours, saves_by_wall_clock
+):
+    """A run without the rolling save loses all work since its last scheduled save."""
+    options = {} if hours == "default" else {"save_state_every_hours": hours}
+    criteria = driver._stop_criteria(
+        driver.Variant(script="runscript_1", **options), tmp_path
+    )
+
+    assert (
+        any(isinstance(c, driver._SaveStateEvery) for c in criteria)
+        is saves_by_wall_clock
+    )
