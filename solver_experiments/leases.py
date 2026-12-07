@@ -160,11 +160,18 @@ def lease_files(host: Host) -> list[Path]:
 
 
 def write_atomically(path: Path, content: str) -> None:
-    """Replace ``path`` by ``content`` so that a reader sees the old or the new file."""
+    """Replace ``path`` by ``content`` so that a reader sees the old or the new file.
+
+    The file is readable by everyone: other projects' launchers, which may run as
+    another user, read leases and usage reports, and a file they cannot read counts as
+    malformed.
+
+    """
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".tmp")
     try:
         with os.fdopen(handle, "w") as stream:
             stream.write(content)
+        os.chmod(temporary, 0o644)
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
