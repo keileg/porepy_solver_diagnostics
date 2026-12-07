@@ -36,6 +36,7 @@ parent = "2f95e65951f81b1757c6254b7c0b741a5b995655"
 [coso-dt.environment]
 petscvariables_sha256 = "3e04e64568cf53450dd740fb4b4ba47293d30ae6c4293d8a3da110ac6756e45b"
 threads = "single"
+packages = { python = "3.14.2", numpy = "2.3.5", scipy = "1.16.3", petsc4py = "3.24.3", mpi4py = "4.1.0", mkl = "2025.3.0", pypardiso = "0.4.7" }
 
 # Older campaigns (geothermal and earlier). No current run uses it; it is recorded so
 # that older runs keep a name. It has no fingerprints. Commits of pp_solvers and the
