@@ -31,6 +31,7 @@ from solver_experiments.leases import (
     acquire,
 )
 
+
 def set_available(host: Host, gb: float) -> None:
     host.meminfo.write_text(f"MemAvailable: {int(gb * 1024**2)} kB\n")
 
@@ -482,3 +483,28 @@ def test_a_refused_launch_starts_nothing(live_host: Host, tmp_path: Path):
 
     assert process.wait(timeout=10) == leases.EXIT_REFUSED
     assert not marker.exists()
+
+
+def test_a_retry_replaces_the_lease_of_a_holder_that_is_gone(host: Host):
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    place_lease(host, "thm.wells.r1.json", container="wells", run="r1", pid=gone.pid)
+
+    lease = acquire(host, "thm", "wells", "r1", 1.0)
+
+    assert json.loads(lease.path.read_text())["boot_id"] == "boot-1"
+    assert "holder_gone" in (host.leases / "removed.log").read_text()
+
+
+def test_a_retry_is_refused_while_the_holder_lives(host: Host):
+    place_lease(host, "thm.wells.r1.json", container="wells", run="r1", pid=os.getpid())
+
+    with pytest.raises(Refused, match="still alive"):
+        acquire(host, "thm", "wells", "r1", 1.0)
+
+
+def test_a_lease_without_a_pid_is_not_taken_over(host: Host):
+    place_lease(host, "thm.wells.r1.json", container="wells", run="r1")
+
+    with pytest.raises(Refused, match="still alive"):
+        acquire(host, "thm", "wells", "r1", 1.0)

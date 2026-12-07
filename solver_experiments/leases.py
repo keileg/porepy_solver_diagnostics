@@ -299,7 +299,9 @@ def acquire(
             raise Refused(f"cannot count the malformed lease {blocking[0].name}")
         path = host.leases / f"{project}.{container}.{run}.json"
         if path.exists():
-            raise Refused(f"{path.name} is held by a run that is still alive")
+            if not _holder_has_ended(path):
+                raise Refused(f"{path.name} is held by a run that is still alive")
+            _remove(host, path, "holder_gone", f"{project}.{container}")
         _check_memory(host, project, memory_gb, limits)
         content = {
             **(extra or {}),
@@ -313,6 +315,32 @@ def acquire(
         }
         write_atomically(path, json.dumps(content))
     return Lease(host, path, content)
+
+
+def process_has_ended(pid: int) -> bool:
+    """Whether no process ``pid`` runs in this container; a zombie has ended."""
+    try:
+        os.kill(pid, 0)
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (ProcessLookupError, FileNotFoundError):
+        return True
+    except (PermissionError, OSError, IndexError):
+        return False
+    return state == "Z"
+
+
+def _holder_has_ended(path: Path) -> bool:
+    """Whether the lease in ``path`` is of this boot and its holder's process is gone.
+
+    Only a lease that records the holder's ``pid`` can be judged; the wrapper of a
+    container runs in that container, so the pid is meaningful to the launcher that
+    retries the run. A killed wrapper takes its run with it, so a retry need not wait
+    for the heartbeat to expire.
+
+    """
+    lease = read_lease(path)
+    pid = None if lease is None else lease.get("pid")
+    return isinstance(pid, int) and process_has_ended(pid)
 
 
 def _check_memory(
