@@ -2016,13 +2016,16 @@ def _save_state(model, directory: Path, requested_time: float | None) -> Path:
     The ``.json`` has ``requested_time`` only for a save asked for by schedule point.
     Both files are written under other names and then renamed, the ``.json`` last: a
     reset in the middle of a save leaves no file that looks like a complete state, and
-    a resume looks for the ``.json``.
+    a resume looks for the ``.json``. Leftovers of a save that a reset cut short are
+    removed first.
 
     Returns the path of the ``.npz``.
     """
     time_manager = model.time_manager
     stem = directory / f"state_{time_manager.time:.0f}s"
     partial = directory / f"partial_{stem.name}"
+    for leftover in directory.glob("partial_state_*"):
+        leftover.unlink()
     ModelStateStorage(partial.with_suffix(".npz")).save_state(model)
     saved = {
         "time": time_manager.time,

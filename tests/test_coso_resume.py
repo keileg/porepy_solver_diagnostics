@@ -232,3 +232,18 @@ def test_the_rolling_save_is_on_by_default_and_can_be_turned_off(
         any(isinstance(c, driver._SaveStateEvery) for c in criteria)
         is saves_by_wall_clock
     )
+
+
+def test_the_leftovers_of_a_cut_save_are_removed_by_the_next_save(
+    driver, tmp_path, monkeypatch
+):
+    """Partial files of a reset would otherwise stay in the run's directory for good."""
+    monkeypatch.setattr(driver, "ModelStateStorage", StubStorage)
+    (tmp_path / "partial_state_20s.npz").write_text("cut short")
+
+    driver._save_state(model_at(50.0), tmp_path, None)
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "state_50s.json",
+        "state_50s.npz",
+    ]
