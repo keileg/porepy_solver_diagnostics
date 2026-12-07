@@ -385,6 +385,7 @@ def run_with_lease(
     command: list[str],
     extra: dict[str, Any] | None = None,
     heartbeat_seconds: float = HEARTBEAT_SECONDS,
+    on_started: Callable[[], None] | None = None,
 ) -> tuple[int, int]:
     """Take a lease, run ``command`` under it and release the lease however it ends.
 
@@ -396,6 +397,7 @@ def run_with_lease(
         host, project, container, run, memory_gb, extra: As for :func:`acquire`.
         command: The program and its arguments.
         heartbeat_seconds: The interval of the heartbeat.
+        on_started: Called once the lease is held and the run has started.
 
     Returns:
         The wrapper's exit code (see :func:`exit_code_of`) and the child's own return
@@ -418,6 +420,8 @@ def run_with_lease(
                 number, lambda received, _frame: child.send_signal(received)
             )
         heart.start()
+        if on_started is not None:
+            on_started()
         returncode = child.wait()
     finally:
         stop.set()
