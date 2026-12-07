@@ -1,0 +1,7 @@
+# The shipped geothermal example through run_case.py, a two-length schedule to its end:
+# three steps. About 2.5 minutes, single thread.
+command = [
+  "python", "scripts/run_case.py", "--schedule-length", "2",
+  "--end-time-fraction", "1.0", "--results", "{output}",
+]
+telemetry = "*/*/telemetry.jsonl"
