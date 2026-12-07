@@ -227,7 +227,7 @@ def main(arguments: list[str]) -> int:
             options.expected_peak_gb,
             options.case,
             options.grid_multiplier,
-            options.data_path,
+            None if options.data_path is None else options.data_path.resolve(),
             disk.read_roots(roots_file),
         )
     except Refused as error:
