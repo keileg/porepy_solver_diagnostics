@@ -2014,11 +2014,16 @@ def _save_state(model, directory: Path, requested_time: float | None) -> Path:
     """Write ``state_<time>s.npz`` and its ``.json`` for the model's current time.
 
     The ``.json`` has ``requested_time`` only for a save asked for by schedule point.
+    Both files are written under other names and then renamed, the ``.json`` last: a
+    reset in the middle of a save leaves no file that looks like a complete state, and
+    a resume looks for the ``.json``.
+
     Returns the path of the ``.npz``.
     """
     time_manager = model.time_manager
     stem = directory / f"state_{time_manager.time:.0f}s"
-    ModelStateStorage(stem.with_suffix(".npz")).save_state(model)
+    partial = directory / f"partial_{stem.name}"
+    ModelStateStorage(partial.with_suffix(".npz")).save_state(model)
     saved = {
         "time": time_manager.time,
         "dt": time_manager.dt,
@@ -2026,7 +2031,9 @@ def _save_state(model, directory: Path, requested_time: float | None) -> Path:
     }
     if requested_time is not None:
         saved["requested_time"] = requested_time
-    stem.with_suffix(".json").write_text(json.dumps(saved))
+    partial.with_suffix(".json").write_text(json.dumps(saved))
+    for suffix in (".npz", ".json"):
+        os.replace(partial.with_suffix(suffix), stem.with_suffix(suffix))
     return stem.with_suffix(".npz")
 
 

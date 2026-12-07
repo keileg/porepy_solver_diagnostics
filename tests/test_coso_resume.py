@@ -184,3 +184,32 @@ def test_a_resumed_run_names_the_state_and_run_it_came_from(driver, tmp_path):
         "run_dir": str(tmp_path),
         "time": 150.0,
     }
+
+
+def test_a_save_cut_short_leaves_no_file_that_looks_like_a_state(
+    driver, tmp_path, monkeypatch
+):
+    """A reset during a save must not leave a state that a resume would accept."""
+
+    class BrokenStorage(StubStorage):
+        def save_state(self, model) -> None:
+            super().save_state(model)
+            raise OSError("the machine was reset")
+
+    monkeypatch.setattr(driver, "ModelStateStorage", BrokenStorage)
+    with pytest.raises(OSError):
+        driver._save_state(model_at(50.0), tmp_path, None)
+
+    assert not list(tmp_path.glob("state_*"))
+
+
+def test_a_finished_save_leaves_only_the_state_and_its_json(
+    driver, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(driver, "ModelStateStorage", StubStorage)
+    driver._save_state(model_at(50.0), tmp_path, None)
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "state_50s.json",
+        "state_50s.npz",
+    ]
