@@ -8,8 +8,8 @@
 
 [coso-dt]
 description = "PorePy develop + solver/well telemetry, Newton fixes, cap, dt-control patch; used by thm-wells and thm-solvers for Coso and the geothermal example"
-harness_checked_at = "73e1a5811d013717713f5aad4460a98ad73794e9"
-harness_tree = "bd98cfd6d4ba9e4d697d637793b04b358ff197d6"
+harness_checked_at = "b59146d40b5a6e99ee206de0c37f2728cf06ff3b"
+harness_tree = "b1c13876ba4bc548c7e44e5b5de05b6f2b432ad2"
 
 [coso-dt.porepy]
 commit = "dab91fafd102d0ea8de0deea00ef4aa05f76b615"
