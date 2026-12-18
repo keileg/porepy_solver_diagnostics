@@ -28,6 +28,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib
 import json
 import logging
@@ -166,8 +167,10 @@ class Variant:
             A commit from a colleague's fork must be fetched into the repository first.
         constants: Module-level numeric constants of the runscript to replace, by the
             script's own name (``{"CELL_SIZE_MULTIPLIER": 4.0}``). Added to those set by
-            ``cell_size_multiplier`` and ``strain_rate``. A name the script does not
-            assign a plain number on a line of its own is an error.
+            ``cell_size_multiplier`` and ``strain_rate``. The whole right-hand side is
+            replaced, so a time is given in seconds (``2 * pp.HOUR`` becomes
+            ``7200.0``). A name the script does not assign, at module level, a complete
+            expression on a line of its own is an error.
         script_file: Copy the runscript from this file instead of from the pinned commit
             or the Coso working tree, so that a series of runs uses one frozen version.
         zero_rate_initialization: Set the boundary displacement rate to zero while the
@@ -423,24 +426,44 @@ def _runscript_constants(variant: Variant) -> dict[str, float | None]:
 def _set_runscript_constants(script: Path, values: dict[str, float | None]) -> None:
     """Rewrite module-level numeric constants of the private copy of a runscript.
 
+    The whole right-hand side of the assignment is replaced by the number, whether it
+    is a number or an expression on that one line (``2 * pp.HOUR``); a trailing
+    comment is kept. Times are therefore given in seconds.
+
     Parameters:
         script: The runscript in the run's own snapshot.
         values: Constant name to new value; a None value leaves the constant alone.
 
     Raises:
-        ValueError: If a constant to be changed is not assigned a plain number on a
-            line of its own, which would mean the change silently did not happen.
+        ValueError: If a constant to be changed is not assigned, at module level, a
+            complete expression on a line of its own (an assignment continued on the
+            next line would otherwise be cut), which would mean the change silently
+            did not happen or broke the script.
 
     """
     text = script.read_text()
     for name, value in values.items():
         if value is None:
             continue
-        pattern = re.compile(rf"^{name} = [0-9.eE+-]+(?=\s|$)", re.MULTILINE)
-        text, count = pattern.subn(f"{name} = {value!r}", text, count=1)
-        if count != 1:
-            raise ValueError(f"{script.name} has no line '{name} = <number>'.")
+        pattern = re.compile(
+            rf"^{name} = (?P<rhs>[^#\n]*?)(?P<tail>[ \t]*(#.*)?)$", re.MULTILINE
+        )
+        match = pattern.search(text)
+        if match is None or not _is_complete_expression(match["rhs"]):
+            raise ValueError(
+                f"{script.name} has no line '{name} = <expression>' on its own."
+            )
+        text = text[: match.start("rhs")] + repr(value) + text[match.end("rhs") :]
     script.write_text(text)
+
+
+def _is_complete_expression(source: str) -> bool:
+    """Whether ``source`` is a whole Python expression (not cut off mid-way)."""
+    try:
+        ast.parse(source.strip(), mode="eval")
+    except SyntaxError:
+        return False
+    return bool(source.strip())
 
 
 def _execute(script: Path, directory: Path) -> None:
@@ -2217,7 +2240,9 @@ def _parse_arguments() -> tuple[Variant, Path]:
         default=[],
         metavar="NAME=VALUE",
         help="Replace a module-level numeric constant of the runscript, by its own "
-        "name (repeatable), e.g. --set CELL_SIZE_MULTIPLIER=4.",
+        "name (repeatable), e.g. --set CELL_SIZE_MULTIPLIER=4. The whole one-line "
+        "right-hand side is replaced, so times are in seconds: "
+        "--set TRANSITION_DURATION=1800.",
     )
     parser.add_argument("directory", type=Path)
     parser.add_argument("--linear-solver", choices=LINEAR_SOLVERS, default="as_given")

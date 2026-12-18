@@ -357,3 +357,31 @@ def test_a_constant_the_script_lacks_is_an_error(
     )
     with pytest.raises(ValueError, match="no line 'NOT_THERE"):
         driver._snapshot_coso(tmp_path / "missing", variant)
+
+
+def test_a_constant_given_as_an_expression_is_replaced_and_its_comment_kept(
+    driver, tmp_path
+) -> None:
+    """Times like ``2 * pp.HOUR`` are set in seconds; the comment stays."""
+    script = tmp_path / "script.py"
+    script.write_text(
+        "import porepy as pp\n"
+        "TRANSITION_DURATION = 2 * pp.HOUR  # Ramps.\n"
+        "INITIAL_SHUTIN_DURATION = 2 * pp.DAY\n"
+        "    TRANSITION_DURATION = 5  # not module level\n"
+    )
+    driver._set_runscript_constants(
+        script, {"TRANSITION_DURATION": 1800.0, "INITIAL_SHUTIN_DURATION": 0.0}
+    )
+    text = script.read_text()
+
+    assert "TRANSITION_DURATION = 1800.0  # Ramps.\n" in text
+    assert "INITIAL_SHUTIN_DURATION = 0.0\n" in text
+    assert "    TRANSITION_DURATION = 5  # not module level\n" in text
+
+
+def test_an_assignment_continued_on_the_next_line_is_an_error(driver, tmp_path) -> None:
+    script = tmp_path / "script.py"
+    script.write_text("BOUNDS = (\n    0.0,\n    1.0,\n)\n")
+    with pytest.raises(ValueError, match="no line 'BOUNDS"):
+        driver._set_runscript_constants(script, {"BOUNDS": 2.0})
