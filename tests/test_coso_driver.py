@@ -276,3 +276,84 @@ def test_a_runscript_is_dirty_unless_it_is_the_pinned_one_with_declared_constant
     assert not driver._case_state(declared_tree, coarser)["dirty"]
     assert driver._case_state(edited, plain)["dirty"]
     assert driver._case_state(declared_tree, plain)["dirty"]
+
+
+@pytest.fixture
+def two_commit_repository(driver, tmp_path, monkeypatch):
+    """A Coso-like repository whose runscript changes between its two commits."""
+    import subprocess
+
+    repository = tmp_path / "coso_repository"
+    repository.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repository), "-c", "user.name=t", "-c", "user.email=t@t",
+             *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
+
+    git("init", "-q")
+    script = repository / "runscript_4_standalone.py"
+    commits = []
+    for version in (1, 2):
+        script.write_text(
+            f"CELL_SIZE_MULTIPLIER = 3.0\nNUM_BINS = 3\nVERSION = {version}\n"
+        )
+        git("add", ".")
+        git("commit", "-q", "-m", f"version {version}")
+        commits.append(git("rev-parse", "HEAD"))
+    monkeypatch.setattr(driver, "COSO_REPOSITORY", repository)
+    monkeypatch.setattr(driver, "COSO_COMMIT", commits[0])
+    return commits
+
+
+def test_a_variant_unpacks_its_own_commit_and_is_clean_against_it(
+    driver, tmp_path, two_commit_repository
+) -> None:
+    """A run of a newer standalone version must not silently use the pinned one."""
+    first, second = two_commit_repository
+    name = "runscript_4_standalone"
+    pinned = driver.Variant(script=name)
+    newer = driver.Variant(script=name, coso_commit=second)
+    tree_pinned = driver._snapshot_coso(tmp_path / "pinned", pinned)
+    tree_newer = driver._snapshot_coso(tmp_path / "newer", newer)
+
+    assert "VERSION = 1" in (tree_pinned / f"{name}.py").read_text()
+    assert "VERSION = 2" in (tree_newer / f"{name}.py").read_text()
+    assert driver._case_state(tree_pinned, pinned)["commit"] == first
+    state = driver._case_state(tree_newer, newer)
+    assert state["commit"] == second
+    assert not state["dirty"]
+    # Judged against the pinned commit instead, the newer script would be dirty.
+    assert driver._case_state(tree_newer, pinned)["dirty"]
+
+
+def test_constants_by_name_are_declared_edits_not_dirt(
+    driver, tmp_path, two_commit_repository
+) -> None:
+    """``--set`` keeps an integer an integer, and the state stays clean."""
+    name = "runscript_4_standalone"
+    variant = driver.Variant(
+        script=name,
+        coso_commit=two_commit_repository[1],
+        constants={"CELL_SIZE_MULTIPLIER": 4.0, "NUM_BINS": 5},
+    )
+    tree = driver._snapshot_coso(tmp_path / "set", variant)
+    text = (tree / f"{name}.py").read_text()
+
+    assert "CELL_SIZE_MULTIPLIER = 4.0" in text
+    assert "NUM_BINS = 5\n" in text
+    assert not driver._case_state(tree, variant)["dirty"]
+
+
+def test_a_constant_the_script_lacks_is_an_error(
+    driver, tmp_path, two_commit_repository
+) -> None:
+    variant = driver.Variant(
+        script="runscript_4_standalone",
+        coso_commit=two_commit_repository[1],
+        constants={"NOT_THERE": 1.0},
+    )
+    with pytest.raises(ValueError, match="no line 'NOT_THERE"):
+        driver._snapshot_coso(tmp_path / "missing", variant)
