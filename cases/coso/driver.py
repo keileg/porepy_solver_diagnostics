@@ -82,7 +82,8 @@ class Variant:
     """What a run changes relative to the runscript as given.
 
     Attributes:
-        script: Name of the runscript, e.g. ``"runscript_3"``.
+        script: Name of the runscript, e.g. ``"runscript_3"`` or
+            ``"runscript_4_standalone"``.
         linear_solver: ``"as_given"`` keeps the script's own linear solver;
             ``"pypardiso"`` replaces it by the direct solver; ``"thm_factory"`` and
             ``"system_amg"`` select one of the two PETSc preconditioners the scripts
@@ -160,6 +161,13 @@ class Variant:
             coarser. None keeps the script's value.
         strain_rate: Replace the script's ``BOUNDARY_STRAIN_RATE`` [1/year]. None keeps
             the script's value.
+        coso_commit: The commit of the Coso repository (:data:`COSO_REPOSITORY`) that
+            the run unpacks, in any form git accepts. None takes :data:`COSO_COMMIT`.
+            A commit from a colleague's fork must be fetched into the repository first.
+        constants: Module-level numeric constants of the runscript to replace, by the
+            script's own name (``{"CELL_SIZE_MULTIPLIER": 4.0}``). Added to those set by
+            ``cell_size_multiplier`` and ``strain_rate``. A name the script does not
+            assign a plain number on a line of its own is an error.
         script_file: Copy the runscript from this file instead of from the pinned commit
             or the Coso working tree, so that a series of runs uses one frozen version.
         zero_rate_initialization: Set the boundary displacement rate to zero while the
@@ -217,6 +225,13 @@ class Variant:
     strain_rate: float | None = None
     zero_rate_initialization: bool = False
     script_file: Path | None = None
+    coso_commit: str | None = None
+    constants: dict[str, float] | None = None
+
+
+def _commit(variant: Variant) -> str:
+    """The commit of the Coso repository that the variant's run unpacks."""
+    return variant.coso_commit or COSO_COMMIT
 
 
 @dataclass
@@ -309,7 +324,7 @@ def run(variant: Variant, directory: Path) -> RunRecord:
 
     """
     tree = _snapshot_coso(directory, variant)
-    record = RunRecord(variant=asdict(variant))
+    record = RunRecord(variant=asdict(variant), coso_commit=_commit(variant))
     record.provenance = provenance(
         _case_state(tree, variant), _resumed_from(variant.restart_from)
     )
@@ -351,7 +366,7 @@ def _snapshot_coso(directory: Path, variant: Variant) -> Path:
     tree = directory / "coso"
     tree.mkdir()
     archive = subprocess.run(
-        ["git", "-C", str(COSO_REPOSITORY), "archive", COSO_COMMIT],
+        ["git", "-C", str(COSO_REPOSITORY), "archive", _commit(variant)],
         check=True,
         capture_output=True,
     )
@@ -377,7 +392,7 @@ def _case_state(tree: Path, variant: Variant) -> dict[str, Any] | None:
     name = f"{variant.script}.py"
     declared = {} if variant.script_file is not None else _declared_runscript(variant)
     return committed_state(
-        COSO_REPOSITORY, COSO_COMMIT, {name: tree / name}, declared_edits=declared
+        COSO_REPOSITORY, _commit(variant), {name: tree / name}, declared_edits=declared
     )
 
 
@@ -385,7 +400,7 @@ def _declared_runscript(variant: Variant) -> dict[str, bytes]:
     """The pinned runscript with the variant's constants set, by file name."""
     name = f"{variant.script}.py"
     blob = subprocess.run(
-        ["git", "-C", str(COSO_REPOSITORY), "show", f"{COSO_COMMIT}:{name}"],
+        ["git", "-C", str(COSO_REPOSITORY), "show", f"{_commit(variant)}:{name}"],
         capture_output=True,
     )
     if blob.returncode != 0:
@@ -401,6 +416,7 @@ def _runscript_constants(variant: Variant) -> dict[str, float | None]:
     return {
         "cell_size_multiplier": variant.cell_size_multiplier,
         "BOUNDARY_STRAIN_RATE": variant.strain_rate,
+        **(variant.constants or {}),
     }
 
 
@@ -1667,7 +1683,7 @@ class _Phase:
         metrics = collect_metrics(
             case_id=self.variant.script,
             solver_id=self.directory.name,
-            case={"script": self.variant.script, "coso_commit": COSO_COMMIT},
+            case={"script": self.variant.script, "coso_commit": _commit(self.variant)},
             solver=asdict(self.variant),
             success=success,
             failure_reason=failure_reason,
@@ -2181,7 +2197,27 @@ def _json_default(value: Any) -> Any:
 def _parse_arguments() -> tuple[Variant, Path]:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "script", choices=["runscript_1", "runscript_2", "runscript_3", "runscript_4"]
+        "script",
+        choices=[
+            "runscript_1",
+            "runscript_2",
+            "runscript_3",
+            "runscript_4",
+            "runscript_4_standalone",
+        ],
+    )
+    parser.add_argument(
+        "--coso-commit",
+        help="Commit of the Coso repository to unpack (default: the case's pin).",
+    )
+    parser.add_argument(
+        "--set",
+        dest="constants",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="Replace a module-level numeric constant of the runscript, by its own "
+        "name (repeatable), e.g. --set CELL_SIZE_MULTIPLIER=4.",
     )
     parser.add_argument("directory", type=Path)
     parser.add_argument("--linear-solver", choices=LINEAR_SOLVERS, default="as_given")
@@ -2246,6 +2282,18 @@ def _parse_arguments() -> tuple[Variant, Path]:
     arguments = parser.parse_args()
     if arguments.growth_dt_fraction is not None and not arguments.growth_wells:
         parser.error("--growth-dt-fraction needs --growth-wells.")
+    constants: dict[str, float] = {}
+    for assignment in arguments.constants:
+        name, separator, value = assignment.partition("=")
+        try:
+            if not separator or not name.isidentifier():
+                raise ValueError
+            # An integer constant (a count) must stay one when it is written back.
+            constants[name] = (
+                int(value) if value.lstrip("+-").isdigit() else float(value)
+            )
+        except ValueError:
+            parser.error(f"--set expects NAME=<number>, got '{assignment}'.")
     variant = Variant(
         script=arguments.script,
         linear_solver=arguments.linear_solver,
@@ -2299,6 +2347,8 @@ def _parse_arguments() -> tuple[Variant, Path]:
         strain_rate=arguments.strain_rate,
         zero_rate_initialization=arguments.zero_rate_initialization,
         script_file=arguments.script_file,
+        coso_commit=arguments.coso_commit,
+        constants=constants or None,
     )
     return variant, arguments.directory.resolve()
 
