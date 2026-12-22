@@ -408,3 +408,29 @@ def test_options_for_a_script_solver_without_petsc_are_refused(driver) -> None:
     )
     with pytest.raises(ValueError, match="need a PETSc solver"):
         driver._linear_solver(variant, SimpleNamespace(linear_solver=object()))
+
+
+def test_main_run_options_leave_the_initialisation_alone(driver) -> None:
+    """A looser tolerance meant for the main run must not reach the initialisation."""
+    variant = driver.Variant(
+        script="runscript_4_standalone",
+        main_solver_options={"gmres": {"ksp_rtol": 1e-6}},
+    )
+
+    def script_solver():
+        return SimpleNamespace(
+            solver_options={"gmres": {"ksp_max_it": 400, "ksp_gmres_restart": 400}}
+        )
+
+    initialization = driver._linear_solver(
+        variant, SimpleNamespace(linear_solver=script_solver()), "initialization"
+    )
+    main = driver._linear_solver(
+        variant, SimpleNamespace(linear_solver=script_solver()), "main"
+    )
+    assert "ksp_rtol" not in initialization.solver_options["gmres"]
+    assert main.solver_options["gmres"] == {
+        "ksp_max_it": 400,
+        "ksp_gmres_restart": 400,
+        "ksp_rtol": 1e-6,
+    }

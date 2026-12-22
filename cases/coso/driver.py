@@ -107,6 +107,9 @@ class Variant:
             ``{"mechanics_amg": {"ksp_type": "gmres"}}``); for ``"thm_factory"``,
             ``"system_amg"``, and ``"as_given"`` when the script's own solver is a
             ``pp_solvers`` one.
+        main_solver_options: As ``solver_options``, merged on top of them in the main
+            run only; the initialisation keeps the script's options (and
+            ``solver_options``).
         dump_systems_min_dt: Save every linear system solved at a time step of at
             least this size [s], with its solution and index maps, under
             ``systems_{phase}/``; None saves none.
@@ -213,6 +216,7 @@ class Variant:
     stop_at_step_cut: bool = False
     dump_systems_min_dt: float | None = None
     solver_options: dict[str, dict[str, Any]] | None = None
+    main_solver_options: dict[str, dict[str, Any]] | None = None
     replay: list[dict[str, Any]] | None = None
     replay_min_dt: float = 0.0
     replay_systems: int = 3
@@ -1697,7 +1701,7 @@ class _Phase:
 
     def instrument(self, nonlinear_solver):
         """Swap the linear solver if asked, and wrap it; attach the recorder."""
-        delegate = _linear_solver(self.variant, nonlinear_solver)
+        delegate = _linear_solver(self.variant, nonlinear_solver, self.name)
         self.linear_solver = InstrumentedSolver(delegate)
         nonlinear_solver.linear_solver = self.linear_solver
         if self.variant.dump_systems_min_dt is not None:
@@ -1986,10 +1990,13 @@ def _fixed_stress_against_pressure(model, linear_system) -> dict[str, Any]:
     return report
 
 
-def _linear_solver(variant: Variant, nonlinear_solver) -> pp.solvers.LinearSolverBase:
-    """The linear solver a variant asks for; the script's own for ``"as_given"``."""
+def _linear_solver(
+    variant: Variant, nonlinear_solver, phase: str = "main"
+) -> pp.solvers.LinearSolverBase:
+    """The linear solver a variant asks for in a phase (``"initialization"`` or
+    ``"main"``); the script's own for ``"as_given"``."""
     choice = variant.linear_solver
-    changes = _option_changes(variant)
+    changes = _option_changes(variant, phase)
     if choice == "as_given":
         solver = nonlinear_solver.linear_solver
         if changes:
@@ -2035,11 +2042,14 @@ def _petsc_solver(choice: str, changes: dict[str, dict[str, Any]]):
     )
 
 
-def _option_changes(variant: Variant) -> dict[str, dict[str, Any]]:
-    """The PETSc options a variant changes, per solver key."""
+def _option_changes(variant: Variant, phase: str = "main") -> dict[str, dict[str, Any]]:
+    """The PETSc options a variant changes in a phase, per solver key."""
     changes = {
         key: dict(values) for key, values in (variant.solver_options or {}).items()
     }
+    if phase == "main":
+        for key, values in (variant.main_solver_options or {}).items():
+            changes[key] = {**changes.get(key, {}), **values}
     if variant.gmres_restart is not None:
         changes.setdefault("gmres", {})["ksp_gmres_restart"] = variant.gmres_restart
     return changes
@@ -2291,6 +2301,11 @@ def _parse_arguments() -> tuple[Variant, Path]:
     parser.add_argument("--stop-at-step-cut", action="store_true")
     parser.add_argument("--dump-systems-min-dt", type=float)
     parser.add_argument("--solver-options", type=json.loads)
+    parser.add_argument(
+        "--main-solver-options",
+        type=json.loads,
+        help="PETSc options as --solver-options, for the main run only.",
+    )
     parser.add_argument("--replay", type=json.loads)
     parser.add_argument("--replay-min-dt", type=float, default=0.0)
     parser.add_argument("--replay-systems", type=int, default=3)
@@ -2383,6 +2398,7 @@ def _parse_arguments() -> tuple[Variant, Path]:
         stop_at_step_cut=arguments.stop_at_step_cut,
         dump_systems_min_dt=arguments.dump_systems_min_dt,
         solver_options=arguments.solver_options,
+        main_solver_options=arguments.main_solver_options,
         replay=arguments.replay,
         replay_min_dt=arguments.replay_min_dt,
         replay_systems=arguments.replay_systems,
