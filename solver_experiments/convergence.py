@@ -54,7 +54,10 @@ class RowScaledEquationMetric(pp.Metric):
 
     def _observe(self, linear_system) -> None:
         """Record the row scales and block structure of an assembled Jacobian."""
-        matrix = abs(linear_system.matrix.tocsr())
+        # Work on a copy: scipy's abs() and max() merge duplicate entries of a CSR
+        # matrix in place, which reorders the Jacobian handed to the linear solver and
+        # changes its round-off.
+        matrix = abs(linear_system.matrix.tocsr(copy=True))
         self._row_scale = np.maximum(matrix.max(axis=1).toarray().ravel(), 1e-300)
         blocks: dict[str, list[np.ndarray]] = {}
         for equation, indices in linear_system.equation_indexer.indices.items():
