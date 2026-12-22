@@ -95,6 +95,25 @@ def test_a_block_spread_over_several_grids_is_one_measure() -> None:
     assert measures["mass_balance"] == pytest.approx(np.sqrt(5.0))
 
 
+def test_the_jacobian_handed_to_the_solver_is_left_untouched() -> None:
+    """The metric only reads the Jacobian. scipy merges duplicate entries in place when
+    taking abs() or a row maximum; done on the solver's matrix, that reorders it and
+    changes the linear solve's round-off, so runs with and without the metric drift
+    apart."""
+    data = np.array([1.0, -2.0, 3.0])
+    indices = np.array([1, 0, 0])
+    matrix = sps.csr_matrix((data, indices, np.array([0, 3, 3])), shape=(2, 2))
+    assert not matrix.has_canonical_format
+    model = _model_with(matrix, {"all": [0, 1]})
+    metric = RowScaledEquationMetric(model)
+    model.equation_system.assemble()
+
+    np.testing.assert_array_equal(matrix.data, data)
+    np.testing.assert_array_equal(matrix.indices, indices)
+    # Duplicates still count as their sum: row 0 holds 1 at column 1 and 1 at column 0.
+    assert metric(np.array([2.0, 0.0]))["all"] == pytest.approx(np.sqrt(2.0))
+
+
 def test_residual_only_assemblies_do_not_disturb_the_scales() -> None:
     """The convergence check evaluates the residual without a Jacobian, and must not
     be taken as a new set of row scales."""
