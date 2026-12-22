@@ -385,3 +385,26 @@ def test_an_assignment_continued_on_the_next_line_is_an_error(driver, tmp_path) 
     script.write_text("BOUNDS = (\n    0.0,\n    1.0,\n)\n")
     with pytest.raises(ValueError, match="no line 'BOUNDS"):
         driver._set_runscript_constants(script, {"BOUNDS": 2.0})
+
+
+def test_options_are_merged_into_the_scripts_own_petsc_solver(driver) -> None:
+    """Only the named option changes; the script's other options stay as it set them."""
+    script_options = {"gmres": {"ksp_max_it": 400, "ksp_gmres_restart": 400}}
+    solver = SimpleNamespace(solver_options=script_options)
+    variant = driver.Variant(
+        script="runscript_4_standalone", solver_options={"gmres": {"ksp_rtol": 1e-6}}
+    )
+    returned = driver._linear_solver(variant, SimpleNamespace(linear_solver=solver))
+    assert returned is solver
+    assert solver.solver_options == {
+        "gmres": {"ksp_max_it": 400, "ksp_gmres_restart": 400, "ksp_rtol": 1e-6}
+    }
+    assert script_options["gmres"] == {"ksp_max_it": 400, "ksp_gmres_restart": 400}
+
+
+def test_options_for_a_script_solver_without_petsc_are_refused(driver) -> None:
+    variant = driver.Variant(
+        script="runscript_4_standalone", solver_options={"gmres": {"ksp_rtol": 1e-6}}
+    )
+    with pytest.raises(ValueError, match="need a PETSc solver"):
+        driver._linear_solver(variant, SimpleNamespace(linear_solver=object()))

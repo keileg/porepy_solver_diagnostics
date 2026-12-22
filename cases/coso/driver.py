@@ -104,8 +104,9 @@ class Variant:
             than one attempt, i.e. after the first cut of dt, in whichever phase it
             happens. Nothing is stored as a steady state.
         solver_options: PETSc options merged into the script's, per solver key (e.g.
-            ``{"mechanics_amg": {"ksp_type": "gmres"}}``); only for
-            ``"thm_factory"`` and ``"system_amg"``.
+            ``{"mechanics_amg": {"ksp_type": "gmres"}}``); for ``"thm_factory"``,
+            ``"system_amg"``, and ``"as_given"`` when the script's own solver is a
+            ``pp_solvers`` one.
         dump_systems_min_dt: Save every linear system solved at a time step of at
             least this size [s], with its solution and index maps, under
             ``systems_{phase}/``; None saves none.
@@ -1989,10 +1990,23 @@ def _linear_solver(variant: Variant, nonlinear_solver) -> pp.solvers.LinearSolve
     """The linear solver a variant asks for; the script's own for ``"as_given"``."""
     choice = variant.linear_solver
     changes = _option_changes(variant)
+    if choice == "as_given":
+        solver = nonlinear_solver.linear_solver
+        if changes:
+            # The script's own pp_solvers solver reads its options at every solve, so
+            # merging the changes in leaves everything else the script set untouched.
+            if not hasattr(solver, "solver_options"):
+                raise ValueError(
+                    "PETSc options need a PETSc solver, but the script's own is "
+                    f"{type(solver).__name__}."
+                )
+            options = dict(solver.solver_options)
+            for key, values in changes.items():
+                options[key] = {**options.get(key, {}), **values}
+            solver.solver_options = options
+        return solver
     if changes and choice not in ("thm_factory", "system_amg"):
         raise ValueError(f"PETSc options need a PETSc solver, not {choice!r}.")
-    if choice == "as_given":
-        return nonlinear_solver.linear_solver
     if choice == "pypardiso":
         return build_linear_solver("pypardiso", False, {}).delegate
     if choice in ("thm_factory", "system_amg"):
