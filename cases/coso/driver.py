@@ -69,6 +69,8 @@ from solver_experiments.metrics import collect_metrics, provenance
 from solver_experiments.provenance import committed_state, resumed_from_state
 from solver_experiments.well_flow_growth import cap_dt_by_well_flow_growth
 
+import stopping
+
 logger = logging.getLogger(__name__)
 
 COSO_REPOSITORY = Path("/workdir/Coso")
@@ -189,6 +191,14 @@ class Variant:
             :class:`~solver_experiments.well_flow_growth.WellFlowGrowthCap`). None
             caps nothing.
         growth_wells: Names of the wells whose flow growth caps dt.
+        newton_residual: ``"row_scaled"`` replaces the main run's global residual
+            test by a row-scaled test per equation block (see
+            :func:`stopping.use_row_scaled_residual`); None keeps the script's.
+        newton_residual_rtol: Reduction each block must reach under ``"row_scaled"``.
+        newton_residual_atol: Floor, in solution units, under ``"row_scaled"``.
+        newton_increment: ``"predicted"`` replaces the main run's absolute increment
+            test by the predicted-increment test (see
+            :func:`stopping.use_predicted_increment`); None keeps the script's.
 
     """
 
@@ -223,6 +233,10 @@ class Variant:
     meshing_arguments: dict[str, float] | None = None
     growth_dt_fraction: float | None = None
     growth_wells: list[str] | None = None
+    newton_residual: str | None = None
+    newton_residual_rtol: float = 1e-6
+    newton_residual_atol: float = 1e-10
+    newton_increment: str | None = None
     iteration_target: int | None = None
     cell_size_multiplier: float | None = None
     strain_rate: float | None = None
@@ -628,6 +642,15 @@ def _install_hooks(variant: Variant, directory: Path, record: RunRecord) -> None
                     variant.growth_dt_fraction,
                     directory / "growth_cap.jsonl",
                 )
+            if variant.newton_residual == "row_scaled":
+                stopping.use_row_scaled_residual(
+                    self.solver,
+                    model,
+                    variant.newton_residual_rtol,
+                    variant.newton_residual_atol,
+                )
+            if variant.newton_increment == "predicted":
+                stopping.use_predicted_increment(self.solver)
             instrument_assembly(model, self._timers)
             count_capped_dofs(self.solver, self._timers)
 
@@ -2304,6 +2327,18 @@ def _parse_arguments() -> tuple[Variant, Path]:
         help="Largest lambda*dt of a step, lambda the growth rate of --growth-wells.",
     )
     parser.add_argument("--growth-wells", nargs="+")
+    parser.add_argument(
+        "--newton-residual",
+        choices=["row_scaled"],
+        help="Main-run residual test: row-scaled, per equation block.",
+    )
+    parser.add_argument("--newton-residual-rtol", type=float, default=1e-6)
+    parser.add_argument("--newton-residual-atol", type=float, default=1e-10)
+    parser.add_argument(
+        "--newton-increment",
+        choices=["predicted"],
+        help="Main-run increment test: stop on the predicted remaining change.",
+    )
     arguments = parser.parse_args()
     if arguments.growth_dt_fraction is not None and not arguments.growth_wells:
         parser.error("--growth-dt-fraction needs --growth-wells.")
@@ -2367,6 +2402,10 @@ def _parse_arguments() -> tuple[Variant, Path]:
         },
         growth_dt_fraction=arguments.growth_dt_fraction,
         growth_wells=arguments.growth_wells,
+        newton_residual=arguments.newton_residual,
+        newton_residual_rtol=arguments.newton_residual_rtol,
+        newton_residual_atol=arguments.newton_residual_atol,
+        newton_increment=arguments.newton_increment,
         iteration_target=arguments.iteration_target,
         cell_size_multiplier=arguments.cell_size_multiplier,
         strain_rate=arguments.strain_rate,
